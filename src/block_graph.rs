@@ -594,9 +594,9 @@ pub enum BlockKind {
     /// - A `signs` entry that is not a number — rejected at parse time:
     ///   `field 'signs' entry 'x' is not a number`.
     /// - Mixed `Scalar`/`Vector` inputs — rejected at evaluation time:
-    ///   `VectorSignalNotSupported { block: "<name>" }`.
+    ///   ``VectorSignalNotSupported: block `<name>` was handed a vector signal, and it only reads scalars``.
     /// - `Vector` inputs of differing lengths — rejected at evaluation time:
-    ///   `VectorSignalSizeMismatch { block: "<name>", expected: N, got: M }`.
+    ///   ``VectorSignalSizeMismatch: block `<name>` was handed a vector signal of the wrong length -- expected: N, got: M``.
     /// - A missing `inputs=`/`signs=` is the generic `missing field '<key>'` error — see
     ///   [`BlockInstance`]'s own doc comment.
     ///
@@ -642,9 +642,9 @@ pub enum BlockKind {
     ///   valid Gain shape`.
     /// - `k=abc` — rejected at parse time: `field 'k' is not a number`.
     /// - A matrix `k` with a `Scalar` input — rejected at evaluation time:
-    ///   `VectorSignalNotSupported { block: "<name>" }`.
+    ///   ``VectorSignalNotSupported: block `<name>` was handed a vector signal, and it only reads scalars``.
     /// - A matrix `k` with a `Vector` input whose length isn't `N` — rejected at evaluation
-    ///   time: `VectorSignalSizeMismatch { block: "<name>", expected: N, got: M }`.
+    ///   time: ``VectorSignalSizeMismatch: block `<name>` was handed a vector signal of the wrong length -- expected: N, got: M``.
     /// - A missing `in=`/`k=` is the generic `missing field '<key>'` error — see
     ///   [`BlockInstance`]'s own doc comment.
     ///
@@ -1212,9 +1212,9 @@ pub enum BlockKind {
     ///
     /// ## Errors
     /// - Mixed `Scalar`/`Vector` inputs — rejected at evaluation time:
-    ///   `VectorSignalNotSupported { block: "<name>" }`.
+    ///   ``VectorSignalNotSupported: block `<name>` was handed a vector signal, and it only reads scalars``.
     /// - `Vector` inputs of differing lengths — rejected at evaluation time:
-    ///   `VectorSignalSizeMismatch { block: "<name>", expected: N, got: M }`.
+    ///   ``VectorSignalSizeMismatch: block `<name>` was handed a vector signal of the wrong length -- expected: N, got: M``.
     /// - A missing `inputs=` is the generic `missing field 'inputs'` error — see
     ///   [`BlockInstance`]'s own doc comment.
     ///
@@ -1419,7 +1419,7 @@ pub enum BlockKind {
     /// - A misspelled/unknown name — the same `unknown device kind '<name>'` error as the
     ///   unary entry.
     /// - `Vector` operands of differing lengths — rejected at evaluation time:
-    ///   `VectorSignalSizeMismatch { block: "<name>", expected: N, got: M }`.
+    ///   ``VectorSignalSizeMismatch: block `<name>` was handed a vector signal of the wrong length -- expected: N, got: M``.
     /// - A missing `in1=`/`in2=` is the generic `missing field '<key>'` error — see
     ///   [`BlockInstance`]'s own doc comment.
     ///
