@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::{EvaluationError, InitialCondition, Matrix, MnaSystem};
@@ -59,29 +59,8 @@ impl MnaSystem {
         &self,
         values: &BTreeMap<String, f64>,
     ) -> Result<NumericMnaSystem, EvaluationError> {
-        let mut environment = BTreeMap::new();
-        for (name, expression) in &self.parameter_defaults {
-            if let Ok(value) = expression.evaluate(values) {
-                environment.insert(name.clone(), value);
-            }
-        }
-        environment.extend(values.iter().map(|(name, value)| (name.clone(), *value)));
-
-        let b = evaluate_matrix(&self.b, &environment)?;
-        let input_values: Vec<f64> = self
-            .input_values
-            .iter()
-            .map(|expression| expression.evaluate(&environment).unwrap_or(f64::NAN))
-            .collect();
-        let order = self.unknowns.len();
-        let mut u = vec![0.0; order];
-        for row in 0..order {
-            for (column, input_value) in input_values.iter().enumerate() {
-                if !input_value.is_nan() {
-                    u[row] += b[(row, column)] * input_value;
-                }
-            }
-        }
+        let environment = self.environment(values);
+        let Sources { b, input_values, u } = self.evaluate_sources(&environment)?;
 
         Ok(NumericMnaSystem {
             a: evaluate_matrix(&self.a, &environment)?,
@@ -92,6 +71,135 @@ impl MnaSystem {
             input_values,
             u,
         })
+    }
+
+    /// Evaluates the system, reusing `A` and `K` while the symbols they read are unchanged.
+    ///
+    /// Equal, always, to [`evaluate`](Self::evaluate) -- tested, including across a value that
+    /// changes and one that does not.
+    ///
+    /// `A` and `K` are built from conductances: component values, and a timestep the caller
+    /// folds in afterwards. In a transient run those do not move, while the source values and
+    /// any externally driven inputs move every step. So re-evaluating `A` and `K` walks two
+    /// `order x order` fields of expression trees per step to reproduce, entry for entry, what
+    /// the step before produced.
+    ///
+    /// # Why this is validated rather than keyed
+    ///
+    /// The cache does not assume which symbols vary. [`EvaluationCache`] asks the two matrices
+    /// which symbols they actually read -- transitively through `parameter_defaults`, since a
+    /// symbol in `A` may be a parameter whose own default reads something else -- and compares
+    /// only those values against the previous call. A symbol `A` does not read cannot
+    /// invalidate it, and a symbol it does read cannot fail to. That matters because a wrong
+    /// key here produces no error: it returns the conductances of a circuit the caller is no
+    /// longer simulating, and the run reports plausible numbers for it.
+    ///
+    /// The comparison is one pass over that symbol list; the evaluation it skips is
+    /// `2 * order^2` expression-tree walks.
+    pub fn evaluate_cached(
+        &self,
+        values: &BTreeMap<String, f64>,
+        cache: &mut EvaluationCache,
+    ) -> Result<NumericMnaSystem, EvaluationError> {
+        let environment = self.environment(values);
+        let Sources { b, input_values, u } = self.evaluate_sources(&environment)?;
+
+        let unchanged = cache.matches(&environment);
+        let (a, k) = match (&cache.held, unchanged) {
+            (Some((a, k)), true) => (a.clone(), k.clone()),
+            _ => {
+                let a = evaluate_matrix(&self.a, &environment)?;
+                let k = evaluate_matrix(&self.k, &environment)?;
+                cache.store(&environment, a.clone(), k.clone());
+                (a, k)
+            }
+        };
+
+        Ok(NumericMnaSystem {
+            a,
+            k,
+            b,
+            unknowns: self.unknowns.clone(),
+            inputs: self.inputs.clone(),
+            input_values,
+            u,
+        })
+    }
+
+    /// The symbols `A` and `K` read, transitively through `parameter_defaults`.
+    ///
+    /// A symbol appearing in `A` may be a parameter name, whose default expression reads further
+    /// symbols; those count too, because changing one of them changes `A`.
+    pub fn memoryless_symbols(&self) -> BTreeSet<String> {
+        let mut pending: Vec<String> = Vec::new();
+        for matrix in [&self.a, &self.k] {
+            for expression in matrix.iter() {
+                pending.extend(expression.symbols());
+            }
+        }
+        let mut seen = BTreeSet::new();
+        while let Some(symbol) = pending.pop() {
+            if !seen.insert(symbol.clone()) {
+                continue;
+            }
+            if let Some(default) = self.parameter_defaults.get(&symbol) {
+                pending.extend(default.symbols());
+            }
+        }
+        seen
+    }
+
+    /// Evaluates **only** the source vector `u`, skipping `A` and `K`.
+    ///
+    /// Equal, always, to `self.evaluate(values)?.u` -- the two share the code that computes it,
+    /// and a test asserts the equality -- but it does not evaluate the two `order x order`
+    /// expression matrices whose entries the caller would drop.
+    ///
+    /// This exists for one caller: a trapezoidal step needs the sources at `t - dt` as well as
+    /// at `t`, and asking `evaluate` for them evaluated the whole system twice per timestep to
+    /// use `order` numbers of the second one. Measured in `general-simulator`, that second call
+    /// was comparable to the first, together about a third of a transient run.
+    pub fn evaluate_u(&self, values: &BTreeMap<String, f64>) -> Result<Vec<f64>, EvaluationError> {
+        let environment = self.environment(values);
+        Ok(self.evaluate_sources(&environment)?.u)
+    }
+
+    /// The symbol table an evaluation runs against: the parameter defaults this system carries,
+    /// overridden by the caller's values.
+    fn environment(&self, values: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+        let mut environment = BTreeMap::new();
+        for (name, expression) in &self.parameter_defaults {
+            if let Ok(value) = expression.evaluate(values) {
+                environment.insert(name.clone(), value);
+            }
+        }
+        environment.extend(values.iter().map(|(name, value)| (name.clone(), *value)));
+        environment
+    }
+
+    /// `B`, the input values, and the `u = B * input_values` they imply.
+    ///
+    /// Shared by `evaluate` and `evaluate_u` so the vector cannot differ between them.
+    fn evaluate_sources(
+        &self,
+        environment: &BTreeMap<String, f64>,
+    ) -> Result<Sources, EvaluationError> {
+        let b = evaluate_matrix(&self.b, environment)?;
+        let input_values: Vec<f64> = self
+            .input_values
+            .iter()
+            .map(|expression| expression.evaluate(environment).unwrap_or(f64::NAN))
+            .collect();
+        let order = self.unknowns.len();
+        let mut u = vec![0.0; order];
+        for row in 0..order {
+            for (column, input_value) in input_values.iter().enumerate() {
+                if !input_value.is_nan() {
+                    u[row] += b[(row, column)] * input_value;
+                }
+            }
+        }
+        Ok(Sources { b, input_values, u })
     }
 }
 
@@ -504,6 +612,63 @@ impl NumericMnaSystem {
     }
 }
 
+/// The evaluated `A` and `K` held across calls to
+/// [`evaluate_cached`](MnaSystem::evaluate_cached), with the values of the symbols they read.
+///
+/// Build one per system and keep it for the run. It holds no reference to the system, so pairing
+/// it with a different one is possible -- and harmless: the symbol list would not match and the
+/// matrices would simply be rebuilt.
+#[derive(Debug, Clone, Default)]
+pub struct EvaluationCache {
+    /// The symbols `A` and `K` read, and the value each had at the last evaluation.
+    watched: Vec<(String, f64)>,
+    held: Option<(Matrix<f64>, Matrix<f64>)>,
+}
+
+impl EvaluationCache {
+    /// A cache for `system`, watching the symbols its `A` and `K` read.
+    pub fn new(system: &MnaSystem) -> Self {
+        Self {
+            watched: system
+                .memoryless_symbols()
+                .into_iter()
+                .map(|symbol| (symbol, f64::NAN))
+                .collect(),
+            held: None,
+        }
+    }
+
+    /// Whether every watched symbol has the value it had when the held matrices were built.
+    ///
+    /// `NAN != NAN`, so a freshly built cache never matches and the first call always evaluates.
+    fn matches(&self, environment: &BTreeMap<String, f64>) -> bool {
+        self.watched.iter().all(|(symbol, previous)| {
+            environment.get(symbol).copied().unwrap_or(f64::NAN) == *previous
+        })
+    }
+
+    fn store(&mut self, environment: &BTreeMap<String, f64>, a: Matrix<f64>, k: Matrix<f64>) {
+        for (symbol, slot) in self.watched.iter_mut() {
+            *slot = environment.get(symbol).copied().unwrap_or(f64::NAN);
+        }
+        self.held = Some((a, k));
+    }
+
+    /// Whether anything is held yet. For tests, which is how the reuse is observed at all.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.held.is_none()
+    }
+}
+
+/// What an evaluation of the source side produces: `B`, the input values, and the `u` they
+/// imply. Shared by `evaluate` and `evaluate_u` so the vector cannot differ between them.
+struct Sources {
+    b: Matrix<f64>,
+    input_values: Vec<f64>,
+    u: Vec<f64>,
+}
+
 fn evaluate_matrix(
     matrix: &Matrix<crate::Expression>,
     values: &BTreeMap<String, f64>,
@@ -792,5 +957,190 @@ mod factorisation_agrees_with_elimination {
             ),
             other => panic!("expected a singular column, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod evaluate_u_agrees_with_evaluate {
+    use super::*;
+    use crate::{parse_and_flatten, MnaBuilder};
+    use general_spice_core::Dialect;
+
+    fn system(source: &str) -> MnaSystem {
+        let statements = parse_and_flatten(source, Dialect::Ngspice).unwrap();
+        MnaBuilder::new(Dialect::Ngspice)
+            .build_statements(&statements)
+            .unwrap()
+    }
+
+    /// The contract: `evaluate_u` is `evaluate(..).u`, never an approximation of it. The
+    /// shortcut exists only because the caller drops `A` and `K`; if the two ever disagreed, a
+    /// trapezoidal step would silently integrate against sources the rest of the system does
+    /// not have, and no test of either function alone would notice.
+    ///
+    /// Worth knowing how much each fixture carries: scaling `u[0]` by 1 + 1e-7 inside
+    /// `evaluate_u` is caught by the current-source netlist and tolerated by the other three,
+    /// whose first unknown is a node no source stamps into, so their `u[0]` is zero. One
+    /// failure fails the build, which is why that is acceptable rather than four -- but do not
+    /// read a passing single fixture here as coverage of the whole vector.
+    fn agrees(source: &str, values: &[(&str, f64)]) {
+        let system = system(source);
+        let map: BTreeMap<String, f64> = values
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), *value))
+            .collect();
+        let full = system.evaluate(&map).unwrap();
+        let only_u = system.evaluate_u(&map).unwrap();
+        assert_eq!(
+            full.u, only_u,
+            "evaluate_u disagreed with evaluate for {source}"
+        );
+        // A fixture whose `u` is zero in the entry a mutation happens to touch agrees with
+        // anything. Found the hard way: scaling `u[0]` by 1 + 1e-7 was caught by one of these
+        // four netlists and silently tolerated by the other three, whose first unknown is a
+        // node no source stamps into. So require every entry to be exercised.
+        assert!(!only_u.is_empty(), "empty u proves nothing");
+        assert!(
+            only_u.iter().any(|value| *value != 0.0),
+            "fixture {source} drives nothing into u ({only_u:?}), so it agrees with anything"
+        );
+    }
+
+    #[test]
+    fn for_a_resistive_divider_driven_by_a_source() {
+        agrees("V1 in 0 12\nR1 in mid 1k\nR2 mid 0 2k", &[]);
+    }
+
+    #[test]
+    fn for_a_circuit_with_energy_storage_so_k_is_not_empty() {
+        // K non-empty is the case that matters: those are the entries `evaluate_u` skips.
+        agrees("V1 in 0 5\nR1 in out 100\nC1 out 0 1u\nL1 out 0 1m", &[]);
+    }
+
+    #[test]
+    fn when_a_caller_value_overrides_a_parameter_default() {
+        agrees(
+            ".param rload=1k\nV1 in 0 9\nR1 in out 50\nR2 out 0 {rload}",
+            &[("rload", 470.0)],
+        );
+    }
+
+    #[test]
+    fn for_a_current_source_which_stamps_u_without_an_unknown_of_its_own() {
+        agrees("I1 0 n1 2m\nR1 n1 0 1k\nC1 n1 0 10n", &[]);
+    }
+}
+
+#[cfg(test)]
+mod evaluate_cached_agrees_with_evaluate {
+    use super::*;
+    use crate::{parse_and_flatten, MnaBuilder};
+    use general_spice_core::Dialect;
+
+    fn system(source: &str) -> MnaSystem {
+        let statements = parse_and_flatten(source, Dialect::Ngspice).unwrap();
+        MnaBuilder::new(Dialect::Ngspice)
+            .build_statements(&statements)
+            .unwrap()
+    }
+
+    fn values(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), *value))
+            .collect()
+    }
+
+    const DIVIDER: &str =
+        ".param rload=1k\nV1 in 0 12\nR1 in out 100\nR2 out 0 {rload}\nC1 out 0 1u\nL1 out 0 1m";
+
+    #[test]
+    fn the_cached_and_uncached_forms_agree_step_after_step() {
+        let system = system(DIVIDER);
+        let mut cache = EvaluationCache::new(&system);
+        assert!(cache.is_empty());
+        for step in 0..5 {
+            // Only a source value moves, which is the transient case this exists for.
+            let v = values(&[("rload", 470.0), ("vsrc", 12.0 + step as f64)]);
+            let plain = system.evaluate(&v).unwrap();
+            let cached = system.evaluate_cached(&v, &mut cache).unwrap();
+            assert_eq!(plain.a, cached.a, "A disagreed on step {step}");
+            assert_eq!(plain.k, cached.k, "K disagreed on step {step}");
+            assert_eq!(plain.u, cached.u, "u disagreed on step {step}");
+            assert!(!cache.is_empty(), "nothing was held after step {step}");
+        }
+    }
+
+    #[test]
+    fn a_changed_component_value_is_not_answered_from_the_cache() {
+        // The failure the validation exists to prevent. `rload` is read by A, so changing it
+        // must rebuild; a cache keyed on "only sources vary" would return the old conductance.
+        let system = system(DIVIDER);
+        let mut cache = EvaluationCache::new(&system);
+
+        let before = system
+            .evaluate_cached(&values(&[("rload", 1000.0)]), &mut cache)
+            .unwrap();
+        let after = system
+            .evaluate_cached(&values(&[("rload", 47.0)]), &mut cache)
+            .unwrap();
+        assert_ne!(
+            before.a, after.a,
+            "the changed resistance came from the stale cache"
+        );
+        assert_eq!(
+            after.a,
+            system.evaluate(&values(&[("rload", 47.0)])).unwrap().a,
+            "the rebuilt A is not what a plain evaluate produces"
+        );
+    }
+
+    #[test]
+    fn a_parameter_default_counts_as_read_through_its_own_expression() {
+        // `A` reads `rtotal`; `rtotal`'s default reads `rbase`. Changing `rbase` therefore
+        // changes `A`, so the closure in memoryless_symbols has to reach it -- watching only
+        // the names appearing literally in `A` would serve a stale conductance.
+        //
+        // The default is inserted by hand rather than written as `.param rtotal={rbase*2}`,
+        // because this parser keeps only *constant* parameter defaults: that netlist leaves
+        // `rtotal` with no default at all, so it would not exercise the closure. Driving the
+        // field directly is the point here -- the closure is what is under test, not the
+        // parser.
+        let mut system =
+            system(".param rbase=100\nV1 in 0 5\nR1 in out {rtotal}\nR2 out 0 1k\nC1 out 0 1u");
+        assert!(
+            system.memoryless_symbols().contains("rtotal"),
+            "A does not read rtotal, so this fixture tests nothing: {:?}",
+            system.memoryless_symbols()
+        );
+        assert!(
+            !system.memoryless_symbols().contains("rbase"),
+            "rbase is watched before the default exists, so the closure is not what is tested"
+        );
+
+        system.parameter_defaults.insert(
+            "rtotal".to_string(),
+            crate::Expression::Multiply(vec![
+                crate::Expression::Symbol("rbase".to_string()),
+                crate::Expression::Constant(2.0),
+            ]),
+        );
+        assert!(
+            system.memoryless_symbols().contains("rbase"),
+            "rbase is reachable from A through rtotal but is not watched: {:?}",
+            system.memoryless_symbols()
+        );
+
+        let mut cache = EvaluationCache::new(&system);
+        let before = system
+            .evaluate_cached(&values(&[("rbase", 100.0)]), &mut cache)
+            .unwrap();
+        let after = system
+            .evaluate_cached(&values(&[("rbase", 10.0)]), &mut cache)
+            .unwrap();
+        assert_ne!(
+            before.a, after.a,
+            "a change that reaches A only through a parameter default was served from the cache"
+        );
     }
 }

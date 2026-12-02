@@ -44,7 +44,7 @@ pub use expression::{EvaluationError, Expression};
 pub use factor::{factor, FactorError, Factored};
 pub use matrix::Matrix;
 pub use numeric::{
-    InitialStateError, NumericMnaSystem, NumericStateSpace, StateSpaceError,
+    EvaluationCache, InitialStateError, NumericMnaSystem, NumericStateSpace, StateSpaceError,
     DEFAULT_INITIAL_STATE_TOLERANCE,
 };
 pub use symbolic::{
