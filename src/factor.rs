@@ -108,29 +108,52 @@ impl Factored {
     /// `None` when `b`'s length is not the order of the system. No elimination happens here —
     /// that is the point of the type.
     pub fn solve(&self, b: &[f64]) -> Option<Vec<f64>> {
+        let mut x = vec![0.0; self.order()];
+        self.solve_into(b, &mut x)?;
+        Some(x)
+    }
+
+    /// Solves `A·x = b` into a caller-owned buffer, allocating nothing.
+    ///
+    /// `solve` allocates its answer, which is the wrong shape for a caller that solves many
+    /// right-hand sides against one factorisation inside a loop that runs every timestep:
+    /// `general-simulator`'s fold does `d + 1` of them per step, so at 200,000 steps and a dozen
+    /// devices that is some millions of allocations whose contents are read once and dropped.
+    /// This form lets such a caller hoist one buffer out of the loop.
+    ///
+    /// Returns `None`, touching nothing, unless both slices have this factorisation's order.
+    pub fn solve_into(&self, b: &[f64], x: &mut [f64]) -> Option<()> {
         let n = self.order();
-        if b.len() != n {
+        if b.len() != n || x.len() != n {
             return None;
         }
+        // Both sweeps walk one row of `lu` against one prefix (or suffix) of `x`, which is a dot
+        // product of two contiguous slices. Taking them *as* slices matters more than it looks:
+        // `Matrix`'s `Index` asserts both subscripts on every access, so the indexed form pays a
+        // pair of comparisons and a branch per multiply-add and cannot vectorise. Zipping the
+        // slices removes the bounds check from the inner loop entirely -- the slicing above
+        // proves the range once -- and this is the innermost loop of the whole simulator.
+        let lu = self.lu.as_slice();
         // Forward substitution through L, applying the permutation as we read. L's diagonal is
         // all ones and is not stored, so there is no division in this sweep.
-        let mut x = vec![0.0; n];
         for row in 0..n {
+            let lu_row = &lu[row * n..row * n + n];
             let mut sum = b[self.permutation[row]];
-            for col in 0..row {
-                sum -= self.lu[(row, col)] * x[col];
+            for (coefficient, solved) in lu_row[..row].iter().zip(x[..row].iter()) {
+                sum -= coefficient * solved;
             }
             x[row] = sum;
         }
         // Back substitution through U.
         for row in (0..n).rev() {
+            let lu_row = &lu[row * n..row * n + n];
             let mut sum = x[row];
-            for col in row + 1..n {
-                sum -= self.lu[(row, col)] * x[col];
+            for (coefficient, solved) in lu_row[row + 1..].iter().zip(x[row + 1..].iter()) {
+                sum -= coefficient * solved;
             }
-            x[row] = sum / self.lu[(row, row)];
+            x[row] = sum / lu_row[row];
         }
-        Some(x)
+        Some(())
     }
 
     /// Solves `A·X = B` for every column of `B`, against this one factorisation.
@@ -144,11 +167,12 @@ impl Factored {
         }
         let mut out = Matrix::filled(n, rhs.cols(), 0.0);
         let mut column = vec![0.0; n];
+        let mut solved = vec![0.0; n];
         for col in 0..rhs.cols() {
             for row in 0..n {
                 column[row] = rhs[(row, col)];
             }
-            let solved = self.solve(&column)?;
+            self.solve_into(&column, &mut solved)?;
             for row in 0..n {
                 out[(row, col)] = solved[row];
             }
@@ -213,4 +237,70 @@ pub fn factor(a: &Matrix<f64>, tolerance: f64) -> Result<Factored, FactorError> 
     }
 
     Ok(Factored { lu, permutation })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn m3() -> Matrix<f64> {
+        Matrix::from_vec(3, 3, vec![0.0, 2.0, 1.0, 4.0, 1.0, -1.0, 2.0, -3.0, 5.0]).unwrap()
+    }
+
+    #[test]
+    fn solve_into_ignores_whatever_was_in_the_buffer() {
+        // The point of the reused buffer: a caller hoists it out of a timestep loop, so every
+        // call after the first receives the previous answer still in it. The forward sweep reads
+        // only entries it wrote in that same sweep -- this is that claim tested rather than
+        // argued, because the failure would be a wrong answer on step two of a simulation and
+        // nothing at all on step one.
+        let factored = factor(&m3(), 1e-12).unwrap();
+        let b = [3.0, 4.0, 4.0];
+
+        let clean = factored.solve(&b).unwrap();
+
+        let mut dirty = vec![9.5e7, -1.0 / 3.0, f64::MIN_POSITIVE];
+        factored.solve_into(&b, &mut dirty).unwrap();
+        assert_eq!(
+            clean, dirty,
+            "the buffer's previous contents changed the answer"
+        );
+
+        let mut reused = vec![0.0; 3];
+        factored.solve_into(&b, &mut reused).unwrap();
+        let first = reused.clone();
+        factored.solve_into(&b, &mut reused).unwrap();
+        assert_eq!(
+            first, reused,
+            "a second solve into the same buffer differed"
+        );
+    }
+
+    #[test]
+    fn solve_into_refuses_a_buffer_of_the_wrong_order() {
+        let factored = factor(
+            &Matrix::from_vec(2, 2, vec![2.0, 1.0, 1.0, 3.0]).unwrap(),
+            1e-12,
+        )
+        .unwrap();
+        let mut too_short = vec![0.0; 1];
+        let mut right = vec![0.0; 2];
+        assert!(factored.solve_into(&[1.0, 1.0], &mut too_short).is_none());
+        assert!(factored.solve_into(&[1.0], &mut right).is_none());
+        assert!(factored.solve_into(&[1.0, 1.0], &mut right).is_some());
+    }
+
+    #[test]
+    fn solve_into_answers_the_system_it_was_given() {
+        // Checked by substitution, not against numbers typed into the test.
+        let a = m3();
+        let factored = factor(&a, 1e-12).unwrap();
+        let b = [1.0, -2.0, 0.5];
+        let mut x = vec![7.0; 3];
+        factored.solve_into(&b, &mut x).unwrap();
+        for row in 0..3 {
+            let residual: f64 = (0..3).map(|col| a[(row, col)] * x[col]).sum::<f64>() - b[row];
+            assert!(residual.abs() < 1e-12, "row {row} residual {residual}");
+        }
+    }
 }
