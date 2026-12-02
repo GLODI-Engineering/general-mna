@@ -25,6 +25,7 @@ mod averaging;
 pub mod block_graph;
 mod builder;
 mod expression;
+mod factor;
 mod hierarchy;
 mod matrix;
 mod numeric;
@@ -40,6 +41,7 @@ mod python;
 pub use averaging::{average, small_signal_duty_input, AveragingError, WeightedPhase};
 pub use builder::{BuildError, BuildOptions, MnaBuilder, SwitchState, UnsupportedElementPolicy};
 pub use expression::{EvaluationError, Expression};
+pub use factor::{factor, FactorError, Factored};
 pub use matrix::Matrix;
 pub use numeric::{
     InitialStateError, NumericMnaSystem, NumericStateSpace, StateSpaceError,

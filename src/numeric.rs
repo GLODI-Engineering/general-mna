@@ -699,3 +699,98 @@ impl fmt::Display for StateSpaceError {
 }
 
 impl std::error::Error for StateSpaceError {}
+
+#[cfg(test)]
+mod factorisation_agrees_with_elimination {
+    //! The new factorisation answers what the incumbent elimination answers.
+    //!
+    //! `solve` is this module's Gauss-Jordan and has been the only answer for the life of the
+    //! crate. `factor` is a different elimination with a different arithmetic order, so the
+    //! question that matters is not "is it correct against numbers someone typed" but "does it
+    //! agree with the solver already in service". These tests ask that, which is why they live
+    //! here rather than beside `factor`: `solve` is private to this module.
+
+    use super::solve;
+    use crate::factor::{factor, FactorError};
+    use crate::matrix::Matrix;
+
+    const TOL: f64 = 1e-12;
+
+    fn matrix(rows: usize, cols: usize, values: &[f64]) -> Matrix<f64> {
+        let mut m = Matrix::filled(rows, cols, 0.0);
+        for (index, value) in values.iter().enumerate() {
+            m[(index / cols, index % cols)] = *value;
+        }
+        m
+    }
+
+    /// A matrix whose leading entry is zero, so any correct factorisation must swap rows.
+    fn needs_a_pivot_swap() -> Matrix<f64> {
+        matrix(3, 3, &[0.0, 2.0, 1.0, 4.0, 1.0, -1.0, 2.0, -3.0, 5.0])
+    }
+
+    #[test]
+    fn one_factorisation_answers_every_right_hand_side_the_way_solve_does() {
+        // The claim of the whole module: factor once, solve many, and each answer is the one
+        // the incumbent gives for that right-hand side. Asserted against `solve` itself rather
+        // than against expected numbers, so the new path is pinned to the old one's answers
+        // and cannot drift from them quietly.
+        let a = needs_a_pivot_swap();
+        let factored = factor(&a, TOL).expect("a non-singular matrix factors");
+        let right_hand_sides = [
+            vec![1.0, 0.0, 0.0],
+            vec![0.0, 1.0, 0.0],
+            vec![3.5, -2.0, 11.25],
+            vec![0.0, 0.0, 0.0],
+        ];
+        for b in &right_hand_sides {
+            let incumbent = solve(&a, &matrix(3, 1, b), TOL).expect("the incumbent solves it");
+            let reused = factored.solve(b).expect("the factorisation solves it");
+            for row in 0..3 {
+                assert!(
+                    (incumbent[(row, 0)] - reused[row]).abs() < 1e-9,
+                    "row {row} of {b:?}: incumbent {} vs factored {}",
+                    incumbent[(row, 0)],
+                    reused[row]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_multi_column_form_answers_the_columns_one_at_a_time_would() {
+        // The shape `fold_and_solve` needs: every column against one factorisation.
+        let a = needs_a_pivot_swap();
+        let factored = factor(&a, TOL).expect("factors");
+        let rhs = matrix(3, 3, &[1.0, 0.0, 7.0, 0.0, 1.0, -2.0, 0.0, 0.0, 0.5]);
+        let together = factored.solve_matrix(&rhs).expect("solves");
+        let incumbent = solve(&a, &rhs, TOL).expect("the incumbent solves it");
+        for row in 0..3 {
+            for col in 0..3 {
+                assert!(
+                    (incumbent[(row, col)] - together[(row, col)]).abs() < 1e-9,
+                    "({row},{col}): {} vs {}",
+                    incumbent[(row, col)],
+                    together[(row, col)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_two_agree_about_which_systems_are_singular_and_where() {
+        // A singular system must be refused, not answered with a plausible vector -- and both
+        // must localise it to the same unknown, or a caller's error message changes meaning
+        // depending on which solver it happened to reach.
+        let singular = matrix(3, 3, &[1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 1.0, 1.0, 1.0]);
+        let incumbent = solve(&singular, &matrix(3, 1, &[1.0, 2.0, 3.0]), TOL)
+            .expect_err("a rank-deficient system has no unique solution");
+        match factor(&singular, TOL) {
+            Err(FactorError::Singular { column }) => assert_eq!(
+                column, incumbent,
+                "the two solvers localise the singularity to different unknowns"
+            ),
+            other => panic!("expected a singular column, got {other:?}"),
+        }
+    }
+}
