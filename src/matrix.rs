@@ -48,6 +48,17 @@ impl<T> Matrix<T> {
         &self.data
     }
 
+    /// The backing storage, row-major, for writing.
+    ///
+    /// The companion to [`as_slice`](Self::as_slice), and there for the same reason: `Index`
+    /// asserts both subscripts on every access, so an elementwise pass written with `[(row,
+    /// col)]` pays a pair of comparisons and a branch per element and cannot vectorise. A
+    /// caller walking every entry -- `a + k/dt` over the whole matrix, once per timestep --
+    /// wants the flat slice. Row `r`, column `c` is at `r * cols() + c`.
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        &mut self.data
+    }
+
     /// Returns an iterator over the values.
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.data.iter()
@@ -110,3 +121,38 @@ impl fmt::Display for MatrixShapeError {
 }
 
 impl std::error::Error for MatrixShapeError {}
+
+#[cfg(test)]
+mod slice_access {
+    use super::Matrix;
+
+    #[test]
+    fn the_flat_slice_and_the_subscripts_address_the_same_entry() {
+        // The whole point of as_mut_slice is that a caller may write through it instead of
+        // through Index. If the two disagreed about where (row, col) lives -- a column-major
+        // slice against a row-major Index, say -- every elementwise pass written the fast way
+        // would silently transpose its matrix. Row-major is `row * cols + col`; this is that
+        // contract, tested on a non-square matrix so a transposition cannot pass by symmetry.
+        let mut m = Matrix::filled(2, 3, 0.0);
+        for row in 0..2 {
+            for col in 0..3 {
+                m[(row, col)] = (row * 3 + col) as f64;
+            }
+        }
+        assert_eq!(m.as_slice(), &[0.0, 1.0, 2.0, 3.0, 4.0, 5.0]);
+
+        // Writing through the slice must be visible through the subscripts, at the same place.
+        for (index, slot) in m.as_mut_slice().iter_mut().enumerate() {
+            *slot = 100.0 + index as f64;
+        }
+        for row in 0..2 {
+            for col in 0..3 {
+                assert_eq!(
+                    m[(row, col)],
+                    100.0 + (row * 3 + col) as f64,
+                    "({row}, {col}) disagrees between the slice and the subscripts"
+                );
+            }
+        }
+    }
+}
