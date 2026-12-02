@@ -46,9 +46,17 @@ pub enum FactorError {
     ///
     /// The column index is the one the incumbent `solve` reports, so a caller can say which
     /// unknown the singularity localises to rather than only that the system is singular.
-    Singular { column: usize },
+    Singular {
+        /// The column no usable pivot was found in.
+        column: usize,
+    },
     /// The matrix was not square, so there is nothing to factor.
-    NotSquare { rows: usize, cols: usize },
+    NotSquare {
+        /// The matrix's row count.
+        rows: usize,
+        /// Its column count, which differs from the row count.
+        cols: usize,
+    },
 }
 
 impl std::fmt::Display for FactorError {
