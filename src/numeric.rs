@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use crate::expression::{normalize_symbol, resolve_symbol};
 use crate::{EvaluationError, InitialCondition, Matrix, MnaSystem};
 
 /// Numerically evaluated descriptor system.
@@ -104,10 +105,12 @@ impl MnaSystem {
         let environment = self.environment(values);
         let Sources { b, input_values, u } = self.evaluate_sources(&environment)?;
 
-        let unchanged = cache.matches(&environment);
-        let (a, k) = match (&cache.held, unchanged) {
-            (Some((a, k)), true) => (a.clone(), k.clone()),
-            _ => {
+        let (a, k) = match cache.reusable(&environment, self.unknowns.len()) {
+            Some((a, k)) => {
+                cache.reuses += 1;
+                (a, k)
+            }
+            None => {
                 let a = evaluate_matrix(&self.a, &environment)?;
                 let k = evaluate_matrix(&self.k, &environment)?;
                 cache.store(&environment, a.clone(), k.clone());
@@ -142,7 +145,12 @@ impl MnaSystem {
             if !seen.insert(symbol.clone()) {
                 continue;
             }
-            if let Some(default) = self.parameter_defaults.get(&symbol) {
+            // Canonically, because `parameter_defaults` is canonically keyed while a symbol in
+            // `A` carries the spelling its device card used. An exact lookup here misses a
+            // default whose case differs, and the symbols that default reads then go unwatched
+            // -- a stale `A` served for a change that does reach it, which is a wrong answer
+            // rather than a slow one.
+            if let Some(default) = self.parameter_defaults.get(&normalize_symbol(&symbol)) {
                 pending.extend(default.symbols());
             }
         }
@@ -166,14 +174,38 @@ impl MnaSystem {
 
     /// The symbol table an evaluation runs against: the parameter defaults this system carries,
     /// overridden by the caller's values.
+    ///
+    /// **Keyed canonically**, by [`normalize_symbol`], including the caller's own keys — a
+    /// caller keeps its own spelling, this does not ask it to change. One canonically keyed map
+    /// is what lets every lookup into it be a lookup rather than a case-insensitive search, and
+    /// it is why the evaluator and [`EvaluationCache`] can share one resolution function instead
+    /// of each having its own idea of a symbol's name (#82, #88).
+    ///
+    /// A default is resolved against the values already resolved, repeatedly until a pass adds
+    /// nothing, so a `.param` whose value is another `.param` resolves instead of silently
+    /// vanishing from the environment. A caller's value for a name wins outright: a default for
+    /// a name already supplied is never evaluated.
     fn environment(&self, values: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
-        let mut environment = BTreeMap::new();
-        for (name, expression) in &self.parameter_defaults {
-            if let Ok(value) = expression.evaluate(values) {
-                environment.insert(name.clone(), value);
+        let mut environment: BTreeMap<String, f64> = values
+            .iter()
+            .map(|(name, value)| (normalize_symbol(name), *value))
+            .collect();
+        loop {
+            let mut resolved_one = false;
+            for (name, expression) in &self.parameter_defaults {
+                let key = normalize_symbol(name);
+                if environment.contains_key(&key) {
+                    continue;
+                }
+                if let Ok(value) = expression.evaluate(&environment) {
+                    environment.insert(key, value);
+                    resolved_one = true;
+                }
+            }
+            if !resolved_one {
+                break;
             }
         }
-        environment.extend(values.iter().map(|(name, value)| (name.clone(), *value)));
         environment
     }
 
@@ -351,13 +383,10 @@ impl MnaSystem {
         }
 
         let order = self.unknowns.len();
-        let mut environment = BTreeMap::new();
-        for (name, expression) in &self.parameter_defaults {
-            if let Ok(value) = expression.evaluate(values) {
-                environment.insert(name.clone(), value);
-            }
-        }
-        environment.extend(values.iter().map(|(name, value)| (name.clone(), *value)));
+        // The same symbol table `evaluate` runs against, rather than a second copy of how to
+        // build one: an `ic=` value reads parameters exactly as a device value does, so the two
+        // cannot be allowed to resolve a name differently.
+        let environment = self.environment(values);
 
         let mut x = vec![0.0; order];
         let mut assigned = vec![false; order];
@@ -616,42 +645,104 @@ impl NumericMnaSystem {
 /// [`evaluate_cached`](MnaSystem::evaluate_cached), with the values of the symbols they read.
 ///
 /// Build one per system and keep it for the run. It holds no reference to the system, so pairing
-/// it with a different one is possible -- and harmless: the symbol list would not match and the
-/// matrices would simply be rebuilt.
+/// it with a different one is possible -- and harmless: the held matrices' shape is checked
+/// against the system being evaluated, so they are simply rebuilt.
+///
+/// # Whether it is working
+///
+/// [`reuses`](Self::reuses) and [`rebuilds`](Self::rebuilds) count the two outcomes. A run whose
+/// component values do not move should rebuild once and reuse every step after it; a run that
+/// rebuilds every step is paying for the validation and getting nothing back, and before #88
+/// nothing said so.
 #[derive(Debug, Clone, Default)]
 pub struct EvaluationCache {
-    /// The symbols `A` and `K` read, and the value each had at the last evaluation.
-    watched: Vec<(String, f64)>,
-    held: Option<(Matrix<f64>, Matrix<f64>)>,
+    /// The symbols `A` and `K` read, spelled as the devices spelled them. Resolved against an
+    /// environment by [`resolve_symbol`], the same function [`crate::Expression::evaluate`]
+    /// uses, so the two cannot disagree about what a symbol's name is.
+    watched: Vec<String>,
+    held: Option<Held>,
+    reuses: usize,
+    rebuilds: usize,
+}
+
+/// The matrices a cache holds, and the values the watched symbols had when they were built.
+///
+/// The snapshot lives *inside* the `Option` on purpose. A cold cache has no snapshot at all,
+/// rather than a snapshot of sentinel values: "nothing has been evaluated yet" and "the
+/// environment does not define this symbol" used to be the same `f64::NAN`, which is how a
+/// permanently absent symbol became a permanent cache miss (#88).
+#[derive(Debug, Clone)]
+struct Held {
+    /// One entry per watched symbol, in `watched` order. `None` is a symbol the environment did
+    /// not define -- a value to compare like any other, not a sentinel.
+    snapshot: Vec<Option<f64>>,
+    a: Matrix<f64>,
+    k: Matrix<f64>,
 }
 
 impl EvaluationCache {
     /// A cache for `system`, watching the symbols its `A` and `K` read.
     pub fn new(system: &MnaSystem) -> Self {
         Self {
-            watched: system
-                .memoryless_symbols()
-                .into_iter()
-                .map(|symbol| (symbol, f64::NAN))
-                .collect(),
+            watched: system.memoryless_symbols().into_iter().collect(),
             held: None,
+            reuses: 0,
+            rebuilds: 0,
         }
     }
 
-    /// Whether every watched symbol has the value it had when the held matrices were built.
+    /// How many [`MnaSystem::evaluate_cached`] calls were answered from the held `A` and `K`.
     ///
-    /// `NAN != NAN`, so a freshly built cache never matches and the first call always evaluates.
-    fn matches(&self, environment: &BTreeMap<String, f64>) -> bool {
-        self.watched.iter().all(|(symbol, previous)| {
-            environment.get(symbol).copied().unwrap_or(f64::NAN) == *previous
-        })
+    /// The point of the cache, counted. Zero after a transient run of many steps means the
+    /// validation found something different every step — a genuinely varying component value,
+    /// or a symbol the environment never defines.
+    pub fn reuses(&self) -> usize {
+        self.reuses
+    }
+
+    /// How many [`MnaSystem::evaluate_cached`] calls rebuilt `A` and `K`.
+    ///
+    /// One is the floor: the first call has nothing to reuse.
+    pub fn rebuilds(&self) -> usize {
+        self.rebuilds
+    }
+
+    /// The held matrices, if they are this system's shape and every watched symbol still has
+    /// the value it had when they were built. `None` while the cache is cold, which is a state
+    /// of its own rather than a comparison arranged to fail.
+    ///
+    /// `order` is checked because an absent symbol now compares equal to itself: a cache paired
+    /// with a *different* system, which this type's own documentation calls possible, used to be
+    /// saved from reuse by the `NAN` that never matched. The shape check replaces that accident
+    /// with a reason.
+    fn reusable(
+        &self,
+        environment: &BTreeMap<String, f64>,
+        order: usize,
+    ) -> Option<(Matrix<f64>, Matrix<f64>)> {
+        let held = self.held.as_ref()?;
+        if held.a.rows() != order {
+            return None;
+        }
+        let unchanged = self
+            .watched
+            .iter()
+            .zip(&held.snapshot)
+            .all(|(symbol, previous)| resolve_symbol(environment, symbol) == *previous);
+        unchanged.then(|| (held.a.clone(), held.k.clone()))
     }
 
     fn store(&mut self, environment: &BTreeMap<String, f64>, a: Matrix<f64>, k: Matrix<f64>) {
-        for (symbol, slot) in self.watched.iter_mut() {
-            *slot = environment.get(symbol).copied().unwrap_or(f64::NAN);
-        }
-        self.held = Some((a, k));
+        self.held = Some(Held {
+            snapshot: self
+                .watched
+                .iter()
+                .map(|symbol| resolve_symbol(environment, symbol))
+                .collect(),
+            a,
+            k,
+        });
+        self.rebuilds += 1;
     }
 
     /// Whether anything is held yet. For tests, which is how the reuse is observed at all.
@@ -1118,8 +1209,11 @@ mod evaluate_cached_agrees_with_evaluate {
             "rbase is watched before the default exists, so the closure is not what is tested"
         );
 
+        // Keyed canonically, because that is how `parameter_defaults` is keyed now -- the
+        // builder normalizes a `.param` name on insertion, so that one spelling decides and
+        // every lookup can be a lookup rather than a case-insensitive search (#82, #88).
         system.parameter_defaults.insert(
-            "rtotal".to_string(),
+            "RTOTAL".to_string(),
             crate::Expression::Multiply(vec![
                 crate::Expression::Symbol("rbase".to_string()),
                 crate::Expression::Constant(2.0),
@@ -1142,5 +1236,204 @@ mod evaluate_cached_agrees_with_evaluate {
             before.a, after.a,
             "a change that reaches A only through a parameter default was served from the cache"
         );
+    }
+}
+
+/// What #88 was: the cache's lookup and the evaluator's lookup disagreeing about a symbol's
+/// name, so that a netlist whose device reference and `.param` differ only in case missed on
+/// every step of the whole run.
+///
+/// These assert the *hit*, not the answer. The answers always agreed -- a miss falls through to
+/// a full evaluation -- which is why the tests above passed throughout.
+#[cfg(test)]
+mod the_cache_hits_when_the_spellings_differ {
+    use super::*;
+    use crate::{parse_and_flatten, MnaBuilder};
+    use general_spice_core::Dialect;
+
+    fn system(source: &str) -> MnaSystem {
+        let statements = parse_and_flatten(source, Dialect::Ngspice).unwrap();
+        MnaBuilder::new(Dialect::Ngspice)
+            .build_statements(&statements)
+            .unwrap()
+    }
+
+    fn values(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), *value))
+            .collect()
+    }
+
+    /// Steps a transient-shaped run: only the source value moves, component values do not.
+    fn run(system: &MnaSystem, steps: usize, extra: &[(&str, f64)]) -> EvaluationCache {
+        let mut cache = EvaluationCache::new(system);
+        for step in 0..steps {
+            let mut v = values(extra);
+            v.insert("V1".to_string(), 12.0 + step as f64);
+            let cached = system.evaluate_cached(&v, &mut cache).unwrap();
+            assert_eq!(
+                cached.a,
+                system.evaluate(&v).unwrap().a,
+                "A disagreed with a plain evaluate on step {step}"
+            );
+        }
+        cache
+    }
+
+    #[test]
+    fn a_param_declared_upper_case_and_read_lower_case() {
+        // The exact spelling `tests/mna.rs` has called supported since the evaluator grew its
+        // case-insensitive lookup. Before the fix this rebuilt A and K on all five steps.
+        let system =
+            system(".param RLOAD=2k\nV1 in 0 12\nR1 in out 100\nR2 out 0 rload\nC1 out 0 1u");
+        assert!(
+            system.memoryless_symbols().contains("rload"),
+            "the fixture does not watch the mismatched spelling: {:?}",
+            system.memoryless_symbols()
+        );
+
+        let cache = run(&system, 5, &[]);
+        assert_eq!(
+            (cache.rebuilds(), cache.reuses()),
+            (1, 4),
+            "the cache did not hit on a case-mismatched .param"
+        );
+    }
+
+    #[test]
+    fn a_param_declared_lower_case_and_read_upper_case() {
+        // The other direction, which a netlist reaches just as easily.
+        let system =
+            system(".param rload=2k\nV1 in 0 12\nR1 in out 100\nR2 out 0 RLOAD\nC1 out 0 1u");
+        let cache = run(&system, 5, &[]);
+        assert_eq!((cache.rebuilds(), cache.reuses()), (1, 4));
+    }
+
+    #[test]
+    fn a_caller_value_whose_case_differs_from_the_device_it_feeds() {
+        // The caller keeps its own spelling; the environment canonicalizes its keys. A caller
+        // that supplied `rload` for a device written `{RLOAD}` used to miss every step, and
+        // would also have read the stale `.param` default rather than its own override.
+        let system =
+            system(".param RLOAD=2k\nV1 in 0 12\nR1 in out 100\nR2 out 0 RLOAD\nC1 out 0 1u");
+        let cache = run(&system, 5, &[("rload", 470.0)]);
+        assert_eq!((cache.rebuilds(), cache.reuses()), (1, 4));
+
+        // `out`'s own KCL row carries 1/100 + 1/R2, so the override is visible there: the
+        // default's 2k would make it 0.0105 instead.
+        let overridden = system
+            .evaluate(&values(&[("rload", 470.0), ("V1", 12.0)]))
+            .unwrap();
+        let default = system.evaluate(&values(&[("V1", 12.0)])).unwrap();
+        let out = system
+            .unknowns
+            .iter()
+            .position(|name| name == "V(out)")
+            .unwrap_or_else(|| panic!("no V(out) among {:?}", system.unknowns));
+        assert!(
+            (overridden.a[(out, out)] - (1.0 / 100.0 + 1.0 / 470.0)).abs() < 1e-15,
+            "the caller's 470 did not reach A, so the default won: {}",
+            overridden.a[(out, out)]
+        );
+        assert!(
+            (default.a[(out, out)] - (1.0 / 100.0 + 1.0 / 2000.0)).abs() < 1e-15,
+            "the fixture's own default is not what it claims: {}",
+            default.a[(out, out)]
+        );
+    }
+
+    #[test]
+    fn a_param_whose_value_is_another_param_resolves_rather_than_vanishing() {
+        // `.param` defaults used to be evaluated against the caller's values alone, so a
+        // default naming another default resolved against nothing, was dropped by an
+        // `if let Ok`, and reappeared later as a missing symbol somewhere else (#82).
+        let system = system(
+            ".param RBASE=250\n.param RTOTAL=rbase\nV1 in 0 12\nR1 in out {rtotal}\nC1 out 0 1u",
+        );
+        let evaluated = system.evaluate(&values(&[("V1", 12.0)])).unwrap();
+        assert!(
+            evaluated
+                .a
+                .iter()
+                .any(|entry| (entry - 1.0 / 250.0).abs() < 1e-15),
+            "rtotal did not resolve through rbase: {:?}",
+            evaluated.a
+        );
+    }
+
+    #[test]
+    fn a_default_reached_through_a_case_mismatched_name_is_still_watched() {
+        // The correctness half. `A` reads `rtotal`; `.param RTOTAL=rbase` means a change to
+        // `rbase` changes `A`. An exact lookup into the canonically keyed `parameter_defaults`
+        // would miss `RTOTAL`, leave `rbase` unwatched, and serve a stale conductance for a
+        // change that does reach the matrix.
+        let system = system(
+            ".param RBASE=250\n.param RTOTAL=rbase\nV1 in 0 12\nR1 in out {rtotal}\nC1 out 0 1u",
+        );
+        let watched = system.memoryless_symbols();
+        assert!(
+            watched.contains("rbase"),
+            "rbase reaches A through RTOTAL but is not watched: {watched:?}"
+        );
+
+        let mut cache = EvaluationCache::new(&system);
+        let before = system
+            .evaluate_cached(&values(&[("rbase", 250.0), ("V1", 12.0)]), &mut cache)
+            .unwrap();
+        let after = system
+            .evaluate_cached(&values(&[("rbase", 25.0), ("V1", 12.0)]), &mut cache)
+            .unwrap();
+        assert_ne!(
+            before.a, after.a,
+            "a change reaching A through a case-mismatched default came from the cache"
+        );
+    }
+
+    #[test]
+    fn a_watched_symbol_the_environment_never_defines_does_not_force_a_rebuild() {
+        // The `NAN` sentinel's own failure, isolated. `rbase` is watched because `RTOTAL`'s
+        // default names it, but the caller supplies `rtotal` directly and never `rbase`, so
+        // the environment has no value for it on any step. Absent is a value the snapshot can
+        // hold; `NAN` was not, because it never equalled itself.
+        let system =
+            system(".param RTOTAL=rbase\nV1 in 0 12\nR1 in out {rtotal}\nR2 out 0 1k\nC1 out 0 1u");
+        let watched = system.memoryless_symbols();
+        assert!(
+            watched.contains("rbase"),
+            "the fixture does not watch an absent symbol: {watched:?}"
+        );
+
+        let cache = run(&system, 5, &[("rtotal", 330.0)]);
+        assert_eq!(
+            (cache.rebuilds(), cache.reuses()),
+            (1, 4),
+            "an absent watched symbol was read as a change on every step"
+        );
+    }
+
+    #[test]
+    fn the_counters_say_which_outcome_happened() {
+        // The signal #88 asked for: nothing used to report that the optimisation was off.
+        let system =
+            system(".param RLOAD=2k\nV1 in 0 12\nR1 in out 100\nR2 out 0 rload\nC1 out 0 1u");
+        let mut cache = EvaluationCache::new(&system);
+        assert_eq!((cache.rebuilds(), cache.reuses()), (0, 0));
+
+        system
+            .evaluate_cached(&values(&[("V1", 12.0)]), &mut cache)
+            .unwrap();
+        assert_eq!((cache.rebuilds(), cache.reuses()), (1, 0));
+
+        system
+            .evaluate_cached(&values(&[("V1", 12.0)]), &mut cache)
+            .unwrap();
+        assert_eq!((cache.rebuilds(), cache.reuses()), (1, 1));
+
+        // A watched component value moving is a rebuild, not a hit.
+        system
+            .evaluate_cached(&values(&[("V1", 12.0), ("rload", 47.0)]), &mut cache)
+            .unwrap();
+        assert_eq!((cache.rebuilds(), cache.reuses()), (2, 1));
     }
 }

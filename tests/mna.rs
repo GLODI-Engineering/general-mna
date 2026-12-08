@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use general_mna::{
-    average, BuildError, BuildOptions, Expression, MnaBuilder, StateSpaceError, SwitchState,
-    WeightedPhase,
+    average, BuildError, BuildOptions, EvaluationCache, Expression, MnaBuilder, StateSpaceError,
+    SwitchState, WeightedPhase,
 };
 use general_spice_core::Dialect;
 
@@ -230,6 +230,31 @@ fn parameter_defaults_and_numeric_lookup_are_case_insensitive() {
         .unwrap();
     let evaluated = numeric(&system, &[]);
     assert!((evaluated.a[(0, 0)] - 0.0005).abs() < 1e-15);
+}
+
+#[test]
+fn the_evaluation_cache_hits_when_a_param_and_its_device_differ_only_in_case() {
+    // The spelling above, through the cached entry point. The answers always agreed -- a miss
+    // falls through to a full evaluation -- so what has to be asserted is the *hit*: before
+    // #88 this rebuilt `A` and `K` on every one of the ten steps, for the whole run, and
+    // nothing reported it.
+    let system = MnaBuilder::new(Dialect::Ngspice)
+        .build_fragment(".param RLOAD=2k\nV1 1 0 12\nR1 1 0 rload\nC1 1 0 1u")
+        .unwrap();
+    let mut cache = EvaluationCache::new(&system);
+
+    for step in 0..10 {
+        // Only the source value moves, which is the transient case the cache exists for.
+        let values = BTreeMap::from([("V1".to_string(), 12.0 + f64::from(step))]);
+        let cached = system.evaluate_cached(&values, &mut cache).unwrap();
+        assert_eq!(cached.a, system.evaluate(&values).unwrap().a);
+    }
+
+    assert_eq!(
+        (cache.rebuilds(), cache.reuses()),
+        (1, 9),
+        "the cache did not hit: the device writes 'rload' and the .param writes 'RLOAD'"
+    );
 }
 
 #[test]
