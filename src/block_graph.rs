@@ -454,7 +454,11 @@ pub enum BlockKind {
     /// That makes a header-derived name a claim on the signal namespace, so a capture whose
     /// second column is headed `OUT` claims `OUT`. A clash with a block that already has that
     /// name is a hard error (`DuplicateBlockName`) rather than one silently winning, and
-    /// `outputs=` is how it is resolved.
+    /// `outputs=` is how it is resolved. Two columns of one capture claiming the *same* name —
+    /// what a units row above the data does, since `second,Volt,Volt` is a preamble line of the
+    /// data's own width — is refused the same way, by
+    /// [`crate::wave_file::WaveFileError::DuplicateOutputName`]: a `ref=` naming the pair could
+    /// not say which channel it meant.
     ///
     /// ## Parameters
     /// - `path=<file>` — required. A relative path resolves against the **process's working
@@ -472,6 +476,13 @@ pub enum BlockKind {
     ///   sample's time so the capture starts at `t = 0`). A scope export is centred on its
     ///   trigger and starts negative; a capture that silently began at `t = -5 ms` would put a
     ///   whole comparison half a window out of phase.
+    /// - `tstep=<seconds>` / `tstart=<seconds>` — optional; the capture's time is
+    ///   `tstart + tstep * row` and the time column's own values go unread. For the export
+    ///   family that writes a sample **index** in the first column and the real time base only
+    ///   in the header, as a `Start` and an `Increment`: nothing in the data rows can recover
+    ///   it, so it is given here rather than inferred. `tstep=` turns this on, `tstart=`
+    ///   defaults to 0 beside it, and `tstart=` alone is refused. `tshift=` then applies to the
+    ///   synthesised times exactly as it does to a file's own.
     /// - `scale=` / `offset=` — optional; `scale * v + offset` per value, for a ×10 probe or a
     ///   removed DC offset.
     /// - `skip=<n>` / `delim=<char>` — optional; override the preamble detection (any leading
@@ -482,13 +493,16 @@ pub enum BlockKind {
     /// row, a non-numeric field, a time column that decreases, a one-column file, a column that
     /// is not there (listing the ones that are), and a number written with a decimal comma —
     /// which is refused rather than guessed at, because `0,001;1,23` is four fields with a
-    /// comma separator and two numbers without one. See [`crate::wave_file::WaveFileError`].
+    /// comma separator and two numbers without one. Two outputs that would share a name are
+    /// refused too, as is a time column of consecutive integers from zero — a sample index read
+    /// as seconds is a 10 ms capture stretched over 20 s with nothing on screen to show it, and
+    /// `tstep=` is the answer the message names. See [`crate::wave_file::WaveFileError`].
     ///
     /// ## Netlist form
     /// ```text
     /// NAME kind=filewave path=<file> [outputs=<n1,n2>] [time=<col>] [cols=<c1,c2>]
     ///      [interp=linear|hold] [after=hold|repeat|zero|error] [tshift=auto|none|<s>]
-    ///      [scale=<k>] [offset=<v>] [skip=<n>] [delim=<char>]
+    ///      [tstart=<s>] [tstep=<s>] [scale=<k>] [offset=<v>] [skip=<n>] [delim=<char>]
     /// ```
     ///
     /// ## Example

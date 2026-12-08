@@ -17,9 +17,9 @@
 //! already implemented and tested. So the file becomes breakpoints here, once, and the existing
 //! evaluation answers every question about what the waveform is between samples.
 //!
-//! # The contract, and the three parts of it that are about real files
+//! # The contract, and the four parts of it that are about real files
 //!
-//! A clean two-column CSV is the easy case and not the one that matters. These three decide
+//! A clean two-column CSV is the easy case and not the one that matters. These four decide
 //! whether a capture off an actual instrument loads:
 //!
 //! 1. **The preamble is skipped by shape, not by vendor.** Every leading line whose first field
@@ -34,8 +34,25 @@
 //!    capture that silently began before `t = 0` would put an entire comparison half a window
 //!    out of phase, and the simulation would look wrong for a reason nowhere on screen. The
 //!    shift is applied and [`WaveTable::applied_shift`] reports it, so the run can say so.
+//! 4. **A time base that is not in the data is given, never inferred.** A whole export family
+//!    writes a sample *index* in the first column and the real time base in the header, as a
+//!    `Start` and an `Increment`. Nothing in the data rows can recover it, so [`TimeBase`]
+//!    takes it: `tstart=`/`tstep=` synthesise the times and discard the index column.
 //!
 //! # What is refused rather than guessed
+//!
+//! **Two outputs under one name.** A units row directly above the data (`second,Volt,Volt`) is
+//! a preamble line of the data's own width, so rule 2 picks it and both channels are called
+//! `Volt`. These are top-level signal names, and a `ref=Volt` cannot say which channel it
+//! means, so the collision is refused and `outputs=` named — see
+//! [`WaveFileError::DuplicateOutputName`]. The alternative, preferring the last preamble line
+//! whose fields are not all unit words, is a sniffer by another name and rule 1's argument
+//! applies to it.
+//!
+//! **A time column that is a sample index.** A first column of consecutive integers from zero
+//! read as seconds spreads a 10 ms capture over 20 s, with every value plausible, the column
+//! monotonic and nothing to notice — so it is refused by name, pointing at the `tstart=`/`tstep=`
+//! of rule 4. `looks_like_a_sample_index` states what that costs when it is wrong.
 //!
 //! A **decimal comma**. `0,001;1,23` is a real European-locale export, and the same bytes with
 //! a comma delimiter are four fields instead of two. There is no reading that is right for both
@@ -87,11 +104,42 @@ pub enum TimeShift {
     By(f64),
 }
 
+/// Where a capture's sample times come from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TimeBase {
+    /// The time column, read as seconds. The default, and what every capture that carries its
+    /// own time base wants.
+    Column,
+    /// Synthesised as `start + step * row`, in seconds — whatever the time column holds is
+    /// discarded.
+    ///
+    /// This is for the export family that puts a sample **index** in the first column and the
+    /// real time base in the header, as a `Start` and an `Increment`: `X,CH1,CH2,Start,Increment`
+    /// over `Sequence,Volt,Volt,-5.0e-03,5.0e-04`. The time base is nowhere in the data rows, so
+    /// no reading of them can recover it — it has to be given.
+    ///
+    /// The time column is still *selected* (and so still excluded from the outputs) under
+    /// [`LoadOptions::time`]; it is only its values that go unread, so an index column of text
+    /// rather than numbers is no obstacle once `skip=` has put the preamble behind it.
+    /// [`TimeShift`] then applies to the synthesised times exactly as it does to a file's own,
+    /// so a `start` of `-5 ms` still arrives at `t = 0` under [`TimeShift::Auto`].
+    StartStep {
+        /// The first sample's time, in seconds — the export's `Start`. Commonly negative, a
+        /// scope export being centred on its trigger.
+        start: f64,
+        /// Seconds between samples — the export's `Increment`. Must be finite and strictly
+        /// positive; see [`WaveFileError::UnusableTimeBase`].
+        step: f64,
+    },
+}
+
 /// How a column's samples are read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadOptions {
     /// Which column holds time. Defaults to the first.
     pub time: ColumnRef,
+    /// Where the sample times come from — see [`TimeBase`].
+    pub time_base: TimeBase,
     /// Which columns become outputs, in order. `None` means every column but the time column.
     pub columns: Option<Vec<ColumnRef>>,
     /// Output names, overriding the header's. Must match the column count when given.
@@ -112,6 +160,7 @@ impl Default for LoadOptions {
     fn default() -> Self {
         LoadOptions {
             time: ColumnRef::Index(0),
+            time_base: TimeBase::Column,
             columns: None,
             names: None,
             skip: None,
@@ -234,6 +283,43 @@ pub enum WaveFileError {
         /// Columns selected.
         columns: usize,
     },
+    /// Two outputs of one capture ended up with the same name.
+    ///
+    /// These are top-level signal names — `names[0]` aliases the block's own name and the rest
+    /// stand on their own — so a measurement points at one with `ref=`. Two outputs under one
+    /// name make that `ref=` unanswerable, and a block that registers two signals under one
+    /// name is broken whatever produced it: a units row that displaced the channel names, a
+    /// capture with two channels genuinely headed the same, or an `outputs=` list that repeats
+    /// itself.
+    DuplicateOutputName {
+        /// The file.
+        path: PathBuf,
+        /// The name claimed twice, as it would have been registered.
+        name: String,
+        /// The one-based columns of the file that both claimed it.
+        columns: (usize, usize),
+        /// Whether the names came from the file's header (`true`) or from `outputs=` (`false`).
+        /// The remedy differs: a header needs overriding, an `outputs=` list needs correcting.
+        from_header: bool,
+    },
+    /// The time column is a run of consecutive integers from zero — a sample index, not
+    /// seconds. See `looks_like_a_sample_index` for what the rule assumes.
+    TimeLooksLikeASampleIndex {
+        /// The file.
+        path: PathBuf,
+        /// How many samples the run covers, so the message can say what the capture would
+        /// otherwise have spanned.
+        samples: usize,
+    },
+    /// A synthesised time base ([`TimeBase::StartStep`]) whose numbers cannot make one.
+    UnusableTimeBase {
+        /// The file.
+        path: PathBuf,
+        /// The `start` given.
+        start: f64,
+        /// The `step` given.
+        step: f64,
+    },
 }
 
 impl fmt::Display for WaveFileError {
@@ -331,6 +417,54 @@ impl fmt::Display for WaveFileError {
                 f,
                 "outputs= names {names} output(s) but {columns} column(s) of '{}' were \
                  selected",
+                path.display()
+            ),
+            WaveFileError::DuplicateOutputName {
+                path,
+                name,
+                columns: (first, second),
+                from_header,
+            } => {
+                write!(
+                    f,
+                    "'{}' columns {first} and {second} claim the same output name, \
+                     '{name}': two outputs of one capture cannot share a name, because each is \
+                     a top-level signal that a measurement's ref= points at, and ref={name} \
+                     could not say which channel it meant",
+                    path.display()
+                )?;
+                if *from_header {
+                    write!(
+                        f,
+                        " -- a units row directly above the data takes the place of the channel \
+                         names, which is the usual cause; outputs=<n1,n2,...> names the outputs \
+                         itself and overrides the header"
+                    )
+                } else {
+                    write!(
+                        f,
+                        " -- outputs= gives that name twice (two spellings differing only in \
+                         case are one name here, as everywhere else a name is resolved)"
+                    )
+                }
+            }
+            WaveFileError::TimeLooksLikeASampleIndex { path, samples } => write!(
+                f,
+                "'{}' has a time column of consecutive integers from zero, 0 to {last}: that is \
+                 a sample index, not a time in seconds, and reading it as seconds stretches the \
+                 capture over {last} s. An export of this shape carries its real time base in \
+                 the header, as a Start and an Increment -- give those as tstart= and tstep= \
+                 and the index column is discarded. A capture that really is sampled one second \
+                 apart loads under tstart=0 tstep=1",
+                path.display(),
+                last = samples.saturating_sub(1)
+            ),
+            WaveFileError::UnusableTimeBase { path, start, step } => write!(
+                f,
+                "'{}': a synthesised time base needs a finite start and a finite, strictly \
+                 positive step, and got start={start}, step={step} -- tstep= is the seconds \
+                 between samples (the export's own Increment), which no capture has as zero or \
+                 negative",
                 path.display()
             ),
         }
@@ -441,6 +575,29 @@ pub fn load_str(
             .collect(),
     };
 
+    // Two outputs under one name is not a cosmetic defect: these are top-level signal names, so
+    // a `ref=` naming the pair cannot say which of them it means. Compared case-insensitively,
+    // because every other name this crate resolves -- an element name, a `.param`, a column
+    // named in `time=`/`cols=` -- resolves that way, so `Volt` and `volt` are one name here too.
+    if let Some((first, second)) = first_repeated_name(&names) {
+        return Err(WaveFileError::DuplicateOutputName {
+            path: path.to_path_buf(),
+            name: names[second].clone(),
+            columns: (value_indices[first] + 1, value_indices[second] + 1),
+            from_header: options.names.is_none(),
+        });
+    }
+
+    if let TimeBase::StartStep { start, step } = options.time_base {
+        if !start.is_finite() || !step.is_finite() || step <= 0.0 {
+            return Err(WaveFileError::UnusableTimeBase {
+                path: path.to_path_buf(),
+                start,
+                step,
+            });
+        }
+    }
+
     let mut times: Vec<f64> = Vec::new();
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); value_indices.len()];
     for (number, line) in &lines[first_data..] {
@@ -453,7 +610,14 @@ pub fn load_str(
                 found: fields.len(),
             });
         }
-        let time = number_at(&fields, time_index, *number, path)?;
+        // With a synthesised time base the time column's own field goes unread: it is an index
+        // being discarded, and what it holds changes nothing. The monotonicity check below
+        // still applies to the synthesised values, and cannot fire on them -- `step` was
+        // refused above unless it is finite and strictly positive.
+        let time = match options.time_base {
+            TimeBase::Column => number_at(&fields, time_index, *number, path)?,
+            TimeBase::StartStep { start, step } => start + step * times.len() as f64,
+        };
         if let Some(previous) = times.last() {
             if time < *previous {
                 return Err(WaveFileError::TimeNotMonotonic {
@@ -473,6 +637,17 @@ pub fn load_str(
     if times.is_empty() {
         return Err(WaveFileError::NoData {
             path: path.to_path_buf(),
+        });
+    }
+
+    // A sample index read as seconds is the silently-wrong load this module exists to prevent:
+    // every value plausible, the column monotonic, nothing refused, and a 10 ms capture spanning
+    // 20 s. It is refused here rather than repaired, because the real time base is in the
+    // header and no reading of the data rows can recover it -- `tstart=`/`tstep=` supply it.
+    if matches!(options.time_base, TimeBase::Column) && looks_like_a_sample_index(&times) {
+        return Err(WaveFileError::TimeLooksLikeASampleIndex {
+            path: path.to_path_buf(),
+            samples: times.len(),
         });
     }
 
@@ -499,6 +674,60 @@ pub fn load_str(
         applied_shift,
         samples: times.len(),
     })
+}
+
+/// The first pair of names that are the same name, as positions in `names`.
+///
+/// Quadratic in the output count on purpose: a capture has channels, not thousands of them, and
+/// the comparison has to be the case-insensitive one a `ref=` will use rather than a hash of
+/// the bytes. The row loop is where the linear-in-the-file work is, and this is not in it.
+fn first_repeated_name(names: &[String]) -> Option<(usize, usize)> {
+    names.iter().enumerate().find_map(|(index, name)| {
+        names[..index]
+            .iter()
+            .position(|earlier| earlier.eq_ignore_ascii_case(name))
+            .map(|earlier| (earlier, index))
+    })
+}
+
+/// Whether `times` is a sample index rather than a time base in seconds.
+///
+/// # What it assumes
+///
+/// That a time column which is **exactly** `0, 1, 2, ..., n - 1` — consecutive integers, from
+/// zero, in units of one — was written as a row counter and not as seconds. A real time column
+/// does not look like this: an instrument's sample interval is a power-of-ten fraction of a
+/// second, and even a one-sample-per-second logger would have to have started at exactly zero
+/// and never dropped or repeated a sample.
+///
+/// The signature is checked on the whole column, not sampled: one non-integer value, one gap,
+/// one repeat anywhere in the file and this is a time column.
+///
+/// # What it does when the assumption fails
+///
+/// It refuses a capture that was right. The remedy is the same option the defect itself needs:
+/// a capture genuinely sampled one second apart loads under `tstart=0 tstep=1`, which states
+/// that time base rather than inferring it, and the refusal's own message says so. Refusing a
+/// correct file that one field reinstates is the cheap error; loading a 10 ms capture as a
+/// 20-second one, with every number plausible and nothing to notice, is the dear one.
+///
+/// # Why three samples
+///
+/// Two rows of `0` then `1` carry no signature at all — that is also the shape of a hand-written
+/// two-point table, a 0-to-1-second ramp, and half the string literals in this module's own
+/// tests. From three consecutive integers on, "a table someone typed" stops being the simpler
+/// explanation.
+///
+/// A **one-based** index (`1, 2, 3, ...`) is deliberately not caught: widening the rule to any
+/// consecutive run would take in a real capture that happens to start at a whole second, and no
+/// export shape in the corpus writes one. Such a file is still read as seconds.
+fn looks_like_a_sample_index(times: &[f64]) -> bool {
+    const SHORTEST: usize = 3;
+    times.len() >= SHORTEST
+        && times
+            .iter()
+            .enumerate()
+            .all(|(row, time)| *time == row as f64)
 }
 
 fn is_blank_or_comment(line: &str) -> bool {
@@ -1058,6 +1287,150 @@ TIME,CH1,CH2
     fn one_data_row_is_a_constant() {
         let table = load_text("t,v\n0,7\n").unwrap();
         assert_eq!(table.columns[0], vec![(0.0, 7.0)]);
+    }
+
+    /// Two columns headed the same thing cannot both be an output: one `ref=` would have to
+    /// mean both of them. The usual cause is a units row, which the corpus test owns; this is
+    /// the rule itself, on a header that simply repeats.
+    #[test]
+    fn two_outputs_cannot_share_a_name() {
+        let error = load_text("t,vc,vc\n0,1,2\n1,3,4\n").unwrap_err();
+        match &error {
+            WaveFileError::DuplicateOutputName {
+                name,
+                columns,
+                from_header,
+                ..
+            } => {
+                assert_eq!(name, "vc");
+                assert_eq!(*columns, (2, 3));
+                assert!(*from_header);
+            }
+            other => panic!("expected DuplicateOutputName, got {other:?}"),
+        }
+        let message = error.to_string();
+        assert!(message.contains("capture.csv"), "{message}");
+        assert!(message.contains("outputs="), "{message}");
+    }
+
+    /// `Vc` and `vc` are one name, because every other name this crate resolves -- an element,
+    /// a `.param`, a column named in `cols=` -- resolves case-insensitively. A pair that only
+    /// differs in case would be two signals whose `ref=` is still ambiguous.
+    #[test]
+    fn a_name_repeated_in_another_case_is_the_same_name() {
+        let error = load_text("t,Vc,vc\n0,1,2\n1,3,4\n").unwrap_err();
+        assert!(
+            matches!(error, WaveFileError::DuplicateOutputName { .. }),
+            "{error}"
+        );
+    }
+
+    /// An `outputs=` list that repeats itself is refused by the same rule, and the message
+    /// names the list rather than the header -- the remedy is not the same one.
+    #[test]
+    fn an_outputs_list_that_repeats_itself_is_refused() {
+        let error = load_str(
+            "t,a,b\n0,1,2\n1,3,4\n",
+            &here(),
+            &LoadOptions {
+                names: Some(vec!["vc".to_string(), "vc".to_string()]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        match &error {
+            WaveFileError::DuplicateOutputName { from_header, .. } => assert!(!*from_header),
+            other => panic!("expected DuplicateOutputName, got {other:?}"),
+        }
+        assert!(error.to_string().contains("twice"), "{error}");
+    }
+
+    /// A time base given as a start and a step, which is the whole of the option: the time
+    /// column's own values are discarded and `start + step * row` takes their place.
+    #[test]
+    fn a_given_time_base_replaces_the_time_column() {
+        let table = load_str(
+            "X,CH1\n0,10\n1,20\n2,30\n",
+            &here(),
+            &LoadOptions {
+                time_base: TimeBase::StartStep {
+                    start: -1.0e-3,
+                    step: 5.0e-4,
+                },
+                time_shift: TimeShift::None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            table.columns[0],
+            vec![(-1.0e-3, 10.0), (-5.0e-4, 20.0), (0.0, 30.0)]
+        );
+    }
+
+    /// A first column of consecutive integers from zero is a sample index, and reading it as
+    /// seconds is the one failure here that nothing downstream could notice -- so it is
+    /// refused, and the refusal names the option that states the real time base.
+    #[test]
+    fn a_time_column_that_counts_rows_is_refused() {
+        let error = load_text("X,CH1\n0,10\n1,20\n2,30\n").unwrap_err();
+        assert!(
+            matches!(
+                error,
+                WaveFileError::TimeLooksLikeASampleIndex { samples: 3, .. }
+            ),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains("sample index"), "{message}");
+        assert!(message.contains("tstart=0 tstep=1"), "{message}");
+    }
+
+    /// Where the rule stops. Two rows of `0` then `1` are as much a hand-written two-point
+    /// table as a sample index, and half the literals in this very module are that shape, so
+    /// the signature needs three. A run that starts at one, or that skips a value, is a time
+    /// column.
+    #[test]
+    fn the_sample_index_rule_needs_three_consecutive_integers_from_zero() {
+        for text in [
+            "t,v\n0,1\n1,2\n",        // two rows: no signature
+            "t,v\n1,1\n2,2\n3,3\n",   // one-based: deliberately not caught
+            "t,v\n0,1\n1,2\n3,3\n",   // a gap
+            "t,v\n0,1\n1,2\n1,3\n",   // a repeat
+            "t,v\n0,1\n0.5,2\n1,3\n", // not integers
+            "t,v\n-1,1\n0,2\n1,3\n",  // consecutive, but not from zero
+        ] {
+            let table = load_text(text).unwrap_or_else(|error| panic!("{text:?}: {error}"));
+            assert!(!table.columns[0].is_empty(), "{text:?}");
+        }
+    }
+
+    /// A step of zero, a negative step or a non-finite one cannot be a sample interval, and are
+    /// refused before they can become breakpoints with no total order -- the same hazard the
+    /// `NotFinite` refusals exist for, reached through the options rather than the file.
+    #[test]
+    fn a_given_time_base_needs_a_finite_positive_step() {
+        for (start, step) in [
+            (0.0, 0.0),
+            (0.0, -1.0),
+            (0.0, f64::NAN),
+            (0.0, f64::INFINITY),
+            (f64::NAN, 1.0),
+        ] {
+            let error = load_str(
+                "X,CH1\n0,10\n1,20\n2,30\n",
+                &here(),
+                &LoadOptions {
+                    time_base: TimeBase::StartStep { start, step },
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(error, WaveFileError::UnusableTimeBase { .. }),
+                "start={start}, step={step}: {error}"
+            );
+        }
     }
 
     /// An unreadable file names the path and the operating system's own reason, rather than a

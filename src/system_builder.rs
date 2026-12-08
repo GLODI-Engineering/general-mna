@@ -897,11 +897,33 @@ fn build_kind(stmt: &general_spice_core::ast::BlockInstance) -> Result<Kind, Str
                     }),
                 }
             };
+            // `tstep=` is what turns the synthesised time base on: it is the sample interval,
+            // the one number the file itself does not hold. `tstart=` defaults to 0 beside it,
+            // since a capture whose index starts at zero and whose first sample is at zero is
+            // the common half of the shape. `tstart=` *alone* is refused rather than taken to
+            // mean a 1 s interval: a time base given by halves is a guess, and this field
+            // exists precisely so that nothing about the time base is guessed.
+            let time_base = match (fields.get("tstep"), fields.get("tstart")) {
+                (None, None) => crate::wave_file::TimeBase::Column,
+                (Some(_), _) => crate::wave_file::TimeBase::StartStep {
+                    start: number("tstart", 0.0)?,
+                    step: number("tstep", 0.0)?,
+                },
+                (None, Some(_)) => {
+                    return Err(format!(
+                        "line {}: device '{name}': tstart= needs tstep= beside it -- the two \
+                         together say the capture's time is start + step * row, and tstep is \
+                         the one number the file does not hold",
+                        line_number + 1
+                    ))
+                }
+            };
             let options = crate::wave_file::LoadOptions {
                 time: fields
                     .get("time")
                     .map(|raw| column_ref(raw))
                     .unwrap_or(crate::wave_file::ColumnRef::Index(0)),
+                time_base,
                 columns: fields
                     .get("cols")
                     .map(|raw| raw.split(',').map(column_ref).collect()),

@@ -21,12 +21,20 @@
 //! a change in any of it is a change in what a user's capture becomes, and "the test still
 //! passes" should mean "their waveform is still the same waveform".
 //!
-//! Three tests pin behaviour that is **wrong**, each pointing at the issue that owns it. A
-//! pinned defect is visible; an un-pinned one is rediscovered.
+//! Two tests pin a name this loader does not recover, each pointing at the issue that owns it
+//! (#51, #52, both closed as deliberate limits: the numbers are right and only the names fall
+//! back to a placeholder). A pinned behaviour is visible; an un-pinned one is rediscovered.
+//!
+//! Two more files were pinned here as outright defects until #49 and #50 were fixed. They are
+//! in the refused section now, which is what fixing them looked like: a capture that cannot be
+//! read correctly is refused by name, naming what would read it, rather than loaded into
+//! something plausible.
 
 use std::path::{Path, PathBuf};
 
-use general_mna::wave_file::{load, ColumnRef, LoadOptions, TimeShift, WaveFileError, WaveTable};
+use general_mna::wave_file::{
+    load, load_str, ColumnRef, LoadOptions, TimeBase, TimeShift, WaveFileError, WaveTable,
+};
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -113,26 +121,6 @@ fn a_metadata_preamble_does_not_become_the_header() {
         "CH1 is the drive, high at the trigger: {}",
         table.columns[0][0].1
     );
-}
-
-/// A units row sits between the channel names and the data, and **takes their place**.
-///
-/// Both `x-axis,CH1,CH2` and `second,Volt,Volt` are preamble lines of the data's width, so the
-/// rule picks the last of them and the outputs are called `Volt` and `Volt`. Two outputs of one
-/// block now share a name, and these are top-level signal names that a measurement's `ref=`
-/// points at -- so `ref=Volt` cannot say which channel it means.
-///
-/// Pinned as it is, not as it should be. See #49.
-#[test]
-fn a_units_row_displaces_the_channel_names() {
-    let table = loaded("units-row-under-header.csv");
-
-    assert_eq!(
-        table.names,
-        ["Volt", "Volt"],
-        "today the units row wins and both outputs are called Volt -- the defect this pins"
-    );
-    assert_eq!(table.samples, 21);
 }
 
 /// Tab-separated, which the delimiter sniffer has to find without being told.
@@ -232,20 +220,27 @@ fn a_capture_of_realistic_length() {
 }
 
 /// The first column is a sample **index**; the time base is in the header's `Start` and
-/// `Increment`. The capture loads, and is wrong by three orders of magnitude.
+/// `Increment`, which is where `tstart=`/`tstep=` get it from.
 ///
-/// Time should be `Start + Increment * x`. Taken as seconds, the index turns a 10 ms window
-/// into a 20 *second* one, and every individual sample is plausible -- the kind of silently
-/// wrong result the rule engine exists to catch, arriving before the rule engine can see it.
+/// Time is `Start + Increment * x`, and nothing in the data rows says so -- the index column
+/// carries no seconds at all, so the time base is given rather than inferred. Given, the 10 ms
+/// window is a 10 ms window: the same capture as `two-column-trigger-centred.csv`, by a
+/// different route. Without it the file is refused rather than loaded as 20 seconds, which is
+/// `a_sample_index_read_as_seconds_is_refused` below.
 ///
-/// The header is not even available to fall back on: `X,CH1,CH2,Start,Increment` is five fields
+/// The header is no fallback for the *names* either: `X,CH1,CH2,Start,Increment` is five fields
 /// against the data's three, so no preamble line has the data's width and the outputs are `c2`
-/// and `c3`.
-///
-/// Pinned as it is. See #50.
+/// and `c3`. That is #51's territory, not this one's.
 #[test]
-fn a_sample_index_is_read_as_seconds() {
-    let table = loaded("sample-index-start-increment.csv");
+fn a_sample_index_loads_as_seconds_when_the_headers_time_base_is_given() {
+    let options = LoadOptions {
+        time_base: TimeBase::StartStep {
+            start: -5.0e-3,
+            step: 5.0e-4,
+        },
+        ..LoadOptions::default()
+    };
+    let table = loaded_with("sample-index-start-increment.csv", &options);
 
     assert_eq!(
         table.names,
@@ -253,12 +248,46 @@ fn a_sample_index_is_read_as_seconds() {
         "no preamble line has the data's width"
     );
     assert_eq!(table.samples, 21);
+    assert!(
+        close(table.applied_shift, 5.0e-3),
+        "the synthesised base starts at the trigger, and the auto shift moves it to zero: {}",
+        table.applied_shift
+    );
     let (first, last) = span(&table, 0);
     assert!(close(first, 0.0));
     assert!(
-        close(last, 20.0),
-        "today the index is seconds, so the 10 ms capture spans {last} s -- the defect this pins"
+        close(last, 10.0e-3),
+        "a 10 ms window, as the header's Increment says -- not {last} s"
     );
+    assert!(
+        close(table.columns[0][0].1, 3.3),
+        "and the values are the file's own, untouched"
+    );
+}
+
+/// The index column is discarded, not read: `tstep=` means the time column's values are never
+/// looked at.
+///
+/// Worth its own test because it is what makes the option work on a file whose index column is
+/// not a number this crate can parse -- a `Sequence 0` label, a `#0`, a hexadecimal counter.
+/// Here the index is replaced with junk and the capture still loads identically, `skip=` being
+/// what puts the preamble behind it once the first data row no longer starts with a number.
+#[test]
+fn a_discarded_index_column_need_not_be_numeric() {
+    let text = "X,CH1\nn/a,1.0\nn/a,2.0\nn/a,3.0\n";
+    let options = LoadOptions {
+        skip: Some(1),
+        time_base: TimeBase::StartStep {
+            start: 0.0,
+            step: 1.0e-3,
+        },
+        ..LoadOptions::default()
+    };
+    let table = load_str(text, Path::new("labelled-index.csv"), &options)
+        .expect("the index column's own fields are never read");
+
+    assert_eq!(table.samples, 3);
+    assert_eq!(table.columns[0], [(0.0, 1.0), (1.0e-3, 2.0), (2.0e-3, 3.0)]);
 }
 
 /// A capture that already starts at zero: `TimeShift::Auto` must be a no-op, and must report it.
@@ -450,8 +479,13 @@ fn an_explicit_skip_counts_lines_as_an_editor_does() {
         other => panic!("expected the units row to be read as data, got {other:?}"),
     }
 
+    // `skip=2` is the one that works here -- and still needs `outputs=`, because skipping both
+    // header rows leaves the units row as the last preamble line of the data's width, which is
+    // the collision `a_units_row_that_displaces_the_names_is_refused` is about. The two options
+    // are independent: this one is about which lines are data.
     let two = LoadOptions {
         skip: Some(2),
+        names: Some(vec!["drive".into(), "vc".into()]),
         ..LoadOptions::default()
     };
     let table = loaded_with("units-row-under-header.csv", &two);
@@ -464,6 +498,124 @@ fn an_explicit_skip_counts_lines_as_an_editor_does() {
 // ---------------------------------------------------------------------------------------------
 // Shapes that are refused, each by name
 // ---------------------------------------------------------------------------------------------
+
+/// A units row sits between the channel names and the data, and **takes their place**.
+///
+/// Both `x-axis,CH1,CH2` and `second,Volt,Volt` are preamble lines of the data's width, so the
+/// header rule picks the last of them and both outputs would be called `Volt`. These are
+/// top-level signal names that a measurement's `ref=` points at, so `ref=Volt` could not say
+/// which channel it meant: the collision is refused, naming both columns and `outputs=`.
+///
+/// The names being *units* rather than channels is the cosmetic half of #49 and is not fixed
+/// here -- preferring the preamble line whose fields are not all unit words is a sniffer, which
+/// the module's own doc argues against. What is fixed is that the capture no longer loads into
+/// something plausible and unusable.
+#[test]
+fn a_units_row_that_displaces_the_names_is_refused() {
+    let error = refused("units-row-under-header.csv");
+    let message = error.to_string();
+    match error {
+        WaveFileError::DuplicateOutputName {
+            name,
+            columns,
+            from_header,
+            ..
+        } => {
+            assert_eq!(name, "Volt");
+            assert_eq!(columns, (2, 3), "both columns, as a user counts them");
+            assert!(from_header, "the header produced it, not outputs=");
+            assert!(message.contains("units row"), "{message}");
+            assert!(message.contains("outputs="), "{message}");
+        }
+        other => panic!("expected DuplicateOutputName, got {other:?}"),
+    }
+}
+
+/// `outputs=` that repeats a name is refused by the same rule, and says so differently.
+///
+/// The collision is about the signals a block registers, not about where the names came from --
+/// so a user who works around the units row by naming both channels `vc` is told, rather than
+/// handed the same unusable block they were trying to avoid.
+#[test]
+fn an_outputs_list_that_repeats_a_name_is_refused_too() {
+    let options = LoadOptions {
+        names: Some(vec!["vc".into(), "VC".into()]),
+        ..LoadOptions::default()
+    };
+    match load(&fixture("metadata-preamble-two-channels.csv"), &options) {
+        Err(error @ WaveFileError::DuplicateOutputName { .. }) => {
+            let message = error.to_string();
+            assert!(
+                message.contains("outputs= gives that name twice"),
+                "the remedy is the list, not the header: {message}"
+            );
+        }
+        other => panic!("expected DuplicateOutputName, got {other:?}"),
+    }
+}
+
+/// A sample index read as seconds: the 10 ms capture that would have spanned 20 s.
+///
+/// Refused rather than loaded, because every value in it is plausible, the time column is
+/// monotonic and nothing downstream could tell. The real time base is in the header, where no
+/// reading of the data rows can reach it, so the message names `tstart=`/`tstep=` -- the option
+/// `a_sample_index_loads_as_seconds_when_the_headers_time_base_is_given` exercises.
+#[test]
+fn a_sample_index_read_as_seconds_is_refused() {
+    let error = refused("sample-index-start-increment.csv");
+    let message = error.to_string();
+    match error {
+        WaveFileError::TimeLooksLikeASampleIndex { samples, .. } => {
+            assert_eq!(samples, 21);
+            assert!(
+                message.contains("0 to 20"),
+                "naming the run it saw: {message}"
+            );
+            assert!(message.contains("tstep="), "and the remedy: {message}");
+        }
+        other => panic!("expected TimeLooksLikeASampleIndex, got {other:?}"),
+    }
+}
+
+/// The escape hatch for a capture that really is sampled one second apart.
+///
+/// The heuristic cannot tell that file from a sample index -- the two are the same bytes. What
+/// it can do is cost one field to overrule, and `tstart=0 tstep=1` is a *statement* of the same
+/// time base rather than an inference of it, which is the difference that matters.
+#[test]
+fn a_capture_genuinely_one_second_apart_loads_when_it_says_so() {
+    let text = "t,v\n0,1\n1,2\n2,3\n";
+    let options = LoadOptions {
+        time_base: TimeBase::StartStep {
+            start: 0.0,
+            step: 1.0,
+        },
+        ..LoadOptions::default()
+    };
+    let table = load_str(text, Path::new("slow-logger.csv"), &options)
+        .expect("stated outright, a one-second time base is a time base");
+
+    assert_eq!(table.columns[0], [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]);
+}
+
+/// A time base given by halves is refused: `tstep=` must be a real sample interval.
+///
+/// Zero, negative and non-finite are all refused up front rather than producing breakpoints
+/// with no total order -- the same hazard the `NotFinite` refusals exist for, reached by a
+/// different door.
+#[test]
+fn a_synthesised_time_base_needs_a_positive_step() {
+    for step in [0.0, -1.0e-3, f64::NAN, f64::INFINITY] {
+        let options = LoadOptions {
+            time_base: TimeBase::StartStep { start: 0.0, step },
+            ..LoadOptions::default()
+        };
+        match load(&fixture("sample-index-start-increment.csv"), &options) {
+            Err(WaveFileError::UnusableTimeBase { .. }) => {}
+            other => panic!("expected UnusableTimeBase for step={step}, got {other:?}"),
+        }
+    }
+}
 
 /// A European-locale export: `;` between fields, `,` inside the numbers.
 ///
