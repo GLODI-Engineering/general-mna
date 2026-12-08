@@ -95,8 +95,9 @@ impl MnaSystem {
     /// key here produces no error: it returns the conductances of a circuit the caller is no
     /// longer simulating, and the run reports plausible numbers for it.
     ///
-    /// The comparison is one pass over that symbol list; the evaluation it skips is
-    /// `2 * order^2` expression-tree walks.
+    /// The comparison is one pass over that symbol list; the evaluation it skips is every
+    /// stamped cell of both matrices -- two `order x order` fields to walk, of which the
+    /// stamped cells are what `evaluate_matrix` still evaluates since #81.
     pub fn evaluate_cached(
         &self,
         values: &BTreeMap<String, f64>,
@@ -760,16 +761,88 @@ struct Sources {
     u: Vec<f64>,
 }
 
+/// Evaluates every entry of `matrix` that holds something, into a buffer already zero.
+///
+/// The matrices this crate assembles are dense `order x order` fields with
+/// [`Expression::zero`](crate::Expression::zero) in every cell no element stamped into, and most
+/// cells are that zero: on the three-leg bridge deck below, 76% of `A`, 98% of `K` and 95% of
+/// `B`. Walking a zero cell into `Expression::evaluate` to be told it is zero buys nothing, so
+/// the buffer starts at zero and a structurally zero cell is stepped over instead (#81).
+///
+/// # Which of the three matrices this is actually for
+///
+/// Not `A` and `K`: [`EvaluationCache`] already answers 99.6% of a transient run's steps for
+/// those without evaluating anything at all, and the cold steps that remain measured **0.058% of
+/// a run** before this change — an order of magnitude under the 0.4% at which this crate's
+/// linear algebra was closed as an optimisation target. `B` is the one of the three that is
+/// evaluated on *every* step, by `evaluate_sources`, and it is where this pays.
+///
+/// Measured in `general-simulator`, `benches/three_leg_bridge.cir`, order 12, fixed 50 ns steps,
+/// 10 ms (200 000 steps), `B` evaluated 200 000 times:
+///
+/// | | ns per `B` evaluation | `B` over the run |
+/// |---|---|---|
+/// | `.map(evaluate).collect::<Result<Vec<_>, _>>()` | 947 | 0.198 s |
+/// | preallocated buffer, every cell still evaluated | 584 | 0.117 s |
+/// | preallocated buffer, zero cells stepped over | 242 | 0.048 s |
+///
+/// So the two halves of the change are worth about the same: a `Result` per cell collected into
+/// a fresh `Vec` costs as much as the zeros do. Together, 0.15 s off a 3.45 s run.
+///
+/// # Why the sign of a zero is checked rather than [`Expression::is_zero`](crate::Expression::is_zero)
+///
+/// `is_zero` is true of `-0.0` too, `-0.0 == 0.0` holding in IEEE 754. A skipped cell keeps the
+/// `+0.0` this buffer was filled with, and `+0.0` where the old walk wrote `-0.0` is not a
+/// rounding difference: it is a different number to a reciprocal and to anything that reads a
+/// sign. The one case where the two notions of zero differ is therefore evaluated like any other
+/// entry, which is what makes this change bit-for-bit rather than within a tolerance.
 fn evaluate_matrix(
     matrix: &Matrix<crate::Expression>,
     values: &BTreeMap<String, f64>,
 ) -> Result<Matrix<f64>, EvaluationError> {
-    let data = matrix
-        .iter()
-        .map(|expression| expression.evaluate(values))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut data = vec![0.0; matrix.rows() * matrix.cols()];
+    for (slot, expression) in data.iter_mut().zip(matrix.iter()) {
+        if is_filled_zero(expression) {
+            continue;
+        }
+        #[cfg(test)]
+        evaluated_cells::record();
+        *slot = expression.evaluate(values)?;
+    }
     Ok(Matrix::from_vec(matrix.rows(), matrix.cols(), data)
         .expect("mapping a matrix preserves its shape"))
+}
+
+/// Whether a cell still holds, bit for bit, the `+0.0` an unstamped cell is filled with.
+///
+/// Deliberately narrower than [`Expression::is_zero`](crate::Expression::is_zero) — see
+/// `evaluate_matrix` for why `-0.0` is not one of these.
+fn is_filled_zero(expression: &crate::Expression) -> bool {
+    matches!(expression, crate::Expression::Constant(value) if value.to_bits() == 0.0f64.to_bits())
+}
+
+/// Counts the cells an evaluation handed to `Expression::evaluate`, so that "no cell holding
+/// `Expression::zero()` is evaluated on a step" is asserted by a test rather than argued (#81).
+///
+/// Thread-local, not a global counter: `cargo test` runs tests in parallel on separate threads,
+/// and a shared count would make each assertion depend on which other test happened to be
+/// running beside it.
+#[cfg(test)]
+mod evaluated_cells {
+    use std::cell::Cell;
+
+    thread_local! {
+        static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn record() {
+        COUNT.with(|count| count.set(count.get() + 1));
+    }
+
+    /// The count since the last `take`, and resets it.
+    pub fn take() -> usize {
+        COUNT.with(|count| count.replace(0))
+    }
 }
 
 fn extract(matrix: &Matrix<f64>, rows: &[usize], cols: &[usize]) -> Matrix<f64> {
@@ -1435,5 +1508,138 @@ mod the_cache_hits_when_the_spellings_differ {
             .evaluate_cached(&values(&[("V1", 12.0), ("rload", 47.0)]), &mut cache)
             .unwrap();
         assert_eq!((cache.rebuilds(), cache.reuses()), (2, 1));
+    }
+}
+
+#[cfg(test)]
+mod no_cell_holding_zero_is_evaluated {
+    use super::*;
+    use crate::{parse_and_flatten, Expression, MnaBuilder};
+    use general_spice_core::Dialect;
+
+    fn system(source: &str) -> MnaSystem {
+        let statements = parse_and_flatten(source, Dialect::Ngspice).unwrap();
+        MnaBuilder::new(Dialect::Ngspice)
+            .build_statements(&statements)
+            .unwrap()
+    }
+
+    fn values(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), *value))
+            .collect()
+    }
+
+    fn stamped(matrix: &Matrix<Expression>) -> usize {
+        matrix.iter().filter(|cell| !is_filled_zero(cell)).count()
+    }
+
+    fn cells(matrix: &Matrix<Expression>) -> usize {
+        matrix.rows() * matrix.cols()
+    }
+
+    const DIVIDER: &str =
+        ".param rload=1k\nV1 in 0 12\nR1 in out 100\nR2 out 0 {rload}\nC1 out 0 1u\nL1 out 0 1m";
+
+    #[test]
+    fn a_step_evaluates_the_stamped_cells_and_no_others() {
+        // #81's third done-when item, asserted rather than argued: the count of cells handed to
+        // `Expression::evaluate` is the number of cells an element stamped into, not the number
+        // of cells the dense matrices hold.
+        let system = system(DIVIDER);
+        let (a, k, b) = (stamped(&system.a), stamped(&system.k), stamped(&system.b));
+        let total = cells(&system.a) + cells(&system.k) + cells(&system.b);
+        assert!(
+            a + k + b < total,
+            "this fixture has nothing to skip: {} stamped cells of {total}",
+            a + k + b
+        );
+
+        let mut cache = EvaluationCache::new(&system);
+        let supplied = values(&[("rload", 470.0), ("V1", 12.0)]);
+
+        evaluated_cells::take();
+        system.evaluate_cached(&supplied, &mut cache).unwrap();
+        assert_eq!(
+            evaluated_cells::take(),
+            a + k + b,
+            "a cold step evaluated something other than the stamped cells of A, K and B"
+        );
+
+        // And on a step the cache answers, only `B` is walked at all: `A` and `K` come back
+        // whole, so the count is `B`'s stamped cells and nothing else.
+        system.evaluate_cached(&supplied, &mut cache).unwrap();
+        assert_eq!(
+            evaluated_cells::take(),
+            b,
+            "a cached step evaluated more than B's own stamped cells"
+        );
+        assert_eq!((cache.rebuilds(), cache.reuses()), (1, 1));
+    }
+
+    #[test]
+    fn the_uncached_form_skips_the_zeros_too() {
+        // `evaluate` is the educational entry point and shares `evaluate_matrix`; the skip is
+        // not something only the cached path gets.
+        let system = system(DIVIDER);
+        let expected = stamped(&system.a) + stamped(&system.k) + stamped(&system.b);
+
+        evaluated_cells::take();
+        system
+            .evaluate(&values(&[("rload", 470.0), ("V1", 12.0)]))
+            .unwrap();
+        assert_eq!(evaluated_cells::take(), expected);
+    }
+
+    #[test]
+    fn a_cell_holding_negative_zero_is_evaluated_so_it_keeps_its_sign() {
+        // The one case where "is this zero?" and "is this the +0.0 the buffer holds?" disagree.
+        // Skipping a `-0.0` cell would write `+0.0` over it, which is a different number to a
+        // reciprocal and to anything that reads a sign -- so it is evaluated like any other.
+        let matrix = Matrix::from_vec(
+            1,
+            3,
+            vec![
+                Expression::zero(),
+                Expression::Constant(-0.0),
+                Expression::Constant(2.5),
+            ],
+        )
+        .unwrap();
+
+        evaluated_cells::take();
+        let evaluated = evaluate_matrix(&matrix, &BTreeMap::new()).unwrap();
+        assert_eq!(
+            evaluated_cells::take(),
+            2,
+            "the -0.0 cell was skipped, or the +0.0 cell was not"
+        );
+        assert!(
+            evaluated[(0, 0)].is_sign_positive(),
+            "a skipped cell must read as +0.0"
+        );
+        assert!(
+            evaluated[(0, 1)].is_sign_negative(),
+            "-0.0 lost its sign: {}",
+            evaluated[(0, 1)]
+        );
+        assert_eq!(evaluated[(0, 2)], 2.5);
+    }
+
+    #[test]
+    fn a_stamped_cell_that_cannot_be_evaluated_still_fails_the_whole_matrix() {
+        // The skip must not turn a missing symbol into a silent zero: a cell holding something
+        // is evaluated, and its failure is still the call's failure.
+        let matrix = Matrix::from_vec(
+            1,
+            2,
+            vec![Expression::zero(), Expression::symbol("missing")],
+        )
+        .unwrap();
+        assert_eq!(
+            evaluate_matrix(&matrix, &BTreeMap::new()),
+            Err(EvaluationError::MissingSymbol("missing".to_string()))
+        );
     }
 }

@@ -5,3 +5,4 @@
 | ID | Title | Severity | Status | Scope | Discovered |
 |---|---|---|---|---|---|
 | [GOTCHA-001](GOTCHA-001-duplicate-element-name-only-checked-for-unknown-bearing-letters.md) | GOTCHA-001 — A duplicate element name was rejected only when the name became an unknown | high | fixed | src/builder.rs | 2026-11-18 |
+| [GOTCHA-002](GOTCHA-002-wall-clock-comparison-of-two-builds-is-dominated-by-code-layout.md) | GOTCHA-002 — Comparing two builds of this crate by wall clock credits the change with code-layout luck | medium | open | src/numeric.rs, src/expression.rs | 2026-12-08 |
