@@ -20,13 +20,13 @@ numbers survived the trip.
 |---|---|---|
 | `two-column-trigger-centred.csv` | one channel, header, time from −5 ms | loads, shifted by 5 ms |
 | `metadata-preamble-two-channels.csv` | narrow metadata preamble, then a header of the data's width | loads as `CH1`, `CH2` |
-| `units-row-under-header.csv` | channel names, then a units row of the same width | loads as `Volt`, `Volt` — #49 |
+| `units-row-under-header.csv` | channel names, then a units row of the same width | refused: `DuplicateOutputName` |
 | `tab-separated.tsv` | tabs | loads |
 | `whitespace-aligned.txt` | aligned columns, `#`/`%` comments, commented header | loads as `c2`, `c3` — #51 |
 | `crlf-trailing-blank.csv` | CRLF and a trailing blank line | loads |
 | `exponent-and-sign-forms.csv` | `E-03`, `e-3`, `+`, a bare `0`, no exponent | loads |
 | `long-capture-2500.csv` | 2 500 samples, two channels | loads |
-| `sample-index-start-increment.csv` | sample index in column 1, time base in the header | loads as 20 **s** — #50 |
+| `sample-index-start-increment.csv` | sample index in column 1, time base in the header | refused: `TimeLooksLikeASampleIndex`; loads under `tstart=`/`tstep=` |
 | `zero-based-time.csv` | already starts at zero | loads, shift 0 |
 | `repeated-timestamp.csv` | two samples at one instant | loads |
 | `overrange-sample.csv` | a clipped sample written `nan` | refused: `NotFinite` |
@@ -40,10 +40,16 @@ numbers survived the trip.
 | `empty-field.csv` | a sample left blank | refused: `NotANumber` |
 | `interleaved-metadata-and-data.csv` | metadata in the left columns, data in the right | refused: `NoData` — #52 |
 
-Four rows name an open issue: that is the outcome today, pinned by a test, and wrong. A pinned
-defect is visible in CI output; an un-pinned one is rediscovered. A fifth defect was found the
-same way and is fixed rather than pinned — the three `NotFinite` rows are what that fix looks
-like from here (#48).
+Two rows still name an issue: that is the outcome today, pinned by a test. Both (#51, #52) were
+closed as deliberate limits rather than fixed — in each the numbers are right and only the
+names fall back to a placeholder — so the pinned tests now record an accepted behaviour. A
+pinned defect is visible in CI output; an un-pinned one is rediscovered.
+
+Three defects found the same way are fixed rather than pinned. The three `NotFinite` rows are
+what the first fix looks like from here (#48); the two rows now reading `refused` are the other
+two (#49, #50). Both follow the same rule: a capture that cannot be read correctly is refused
+by name, naming the option or the field that reads it correctly, rather than loaded into
+something plausible.
 
 **When a real export arrives, add it alongside these rather than editing them.** A fixture whose
 provenance is "measured" is worth more than one whose provenance is "written to pass", and the

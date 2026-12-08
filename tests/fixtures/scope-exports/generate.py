@@ -129,8 +129,8 @@ def units_row_under_header() -> None:
     """Channel names, then a units row of the same width, then the data.
 
     Both rows are preamble and both have the data's field count, so the rule picks the *last*
-    one -- the units. Pinned deliberately: whatever the loader does with this, a reader of the
-    test should be able to see it without running anything.
+    one -- the units, which names both channels `Volt`. Two outputs under one name is refused
+    (#49), so what this file exercises is that refusal and the `outputs=` that resolves it.
     """
     rows = samples(21)
     lines = ["x-axis,CH1,CH2", "second,Volt,Volt"]
@@ -202,8 +202,9 @@ def sample_index_start_increment() -> None:
     """The trap: column 0 is a sample *index*, and the time base is in the header.
 
     Time is `Start + Increment * x`, so the file's own first column is 0, 1, 2, ... . A loader
-    that takes column 0 as seconds reads a 10 ms capture as a 2 500 *second* one and is wrong
-    by seven orders of magnitude, with every sample individually plausible.
+    that takes column 0 as seconds reads a 10 ms capture as a 20 *second* one, with every
+    sample individually plausible. That reading is refused (#50) and `tstart=`/`tstep=` supply
+    the header's own time base, so this file exercises both halves.
     """
     rows = samples(21)
     lines = [
