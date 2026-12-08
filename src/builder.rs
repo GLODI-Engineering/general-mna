@@ -427,7 +427,13 @@ impl MnaBuilder {
             if let Statement::Param(param) | Statement::GlobalParam(param) = statement {
                 for (name, raw_value) in &param.assignments {
                     if let Ok(value) = Expression::parse_scalar(raw_value) {
-                        parameter_defaults.insert(name.clone(), value);
+                        // Keyed canonically, like every other name-keyed map this builder
+                        // makes. `.param RLOAD=2k` read by a device written `rload` is
+                        // supported behaviour, and the two sides can only meet if one of them
+                        // decides the spelling; the alternative -- each lookup searching
+                        // case-insensitively -- is what let the evaluator and the evaluation
+                        // cache disagree about this symbol's name (#82, #88).
+                        parameter_defaults.insert(normalize(name), value);
                     } else if crate::expression::is_non_finite_number(raw_value) {
                         // A hard error rather than the warning below, because the warning
                         // drops the default and every device written `{name}` then reads as an
@@ -1313,7 +1319,7 @@ fn control_and_gain(element: &ElementInstance) -> Result<(&str, Expression), Bui
 }
 
 fn normalize(value: &str) -> String {
-    value.to_ascii_uppercase()
+    crate::expression::normalize_symbol(value)
 }
 
 fn is_ground(value: &str) -> bool {

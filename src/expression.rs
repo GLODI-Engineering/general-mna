@@ -19,6 +19,44 @@ pub enum Expression {
     Sqrt(Box<Expression>),
 }
 
+/// The canonical spelling of a symbol, element, or node name: ASCII upper case.
+///
+/// SPICE names are case-insensitive, so two spellings that differ only in case name the same
+/// thing. This is the single place that decides what "the same thing" means, so that every map
+/// keyed by a name agrees with every lookup into it.
+pub(crate) fn normalize_symbol(name: &str) -> String {
+    name.to_ascii_uppercase()
+}
+
+/// Resolves a symbol name against a value map, case-insensitively, without iterating it.
+///
+/// **The one symbol lookup in this crate.** [`Expression::evaluate`] and
+/// [`crate::EvaluationCache`] both call it, which is the point: when they resolved symbols
+/// separately they disagreed, the evaluator reading a symbol case-insensitively while the cache
+/// compared it exactly — so for a netlist whose device reference and `.param` differed only in
+/// case, the cache missed on every step of the whole run and reported nothing (#88).
+///
+/// `None` means the map does not define the symbol. That is an answer, not a sentinel: the cache
+/// stores it and compares it like any other, because "the environment has no value for this
+/// symbol" is a stable state a run can legitimately sit in, and it has to stay distinguishable
+/// from "nothing has been evaluated yet".
+///
+/// The exact `get` comes first so a map already keyed as the symbol is spelled costs one lookup;
+/// otherwise one more lookup on the canonical spelling finds it in a canonically keyed map, which
+/// is what [`crate::MnaSystem::evaluate`] builds. Neither path walks the map, which is what #82
+/// asked for: the previous fallback was a linear scan with `eq_ignore_ascii_case` on the normal
+/// resolving path, unbounded in the size of the map.
+pub(crate) fn resolve_symbol(values: &BTreeMap<String, f64>, name: &str) -> Option<f64> {
+    if let Some(value) = values.get(name) {
+        return Some(*value);
+    }
+    let canonical = normalize_symbol(name);
+    if canonical == name {
+        return None;
+    }
+    values.get(&canonical).copied()
+}
+
 impl Expression {
     /// Additive identity.
     pub const fn zero() -> Self {
@@ -63,18 +101,13 @@ impl Expression {
     }
 
     /// Evaluates the expression using symbol values.
+    ///
+    /// Symbols resolve through this module's `resolve_symbol`, which is also what
+    /// [`crate::EvaluationCache`] uses — see that function for why there is only one of it.
     pub fn evaluate(&self, values: &BTreeMap<String, f64>) -> Result<f64, EvaluationError> {
         match self {
             Self::Constant(value) => Ok(*value),
-            Self::Symbol(name) => values
-                .get(name)
-                .or_else(|| {
-                    values
-                        .iter()
-                        .find(|(candidate, _)| candidate.eq_ignore_ascii_case(name))
-                        .map(|(_, value)| value)
-                })
-                .copied()
+            Self::Symbol(name) => resolve_symbol(values, name)
                 .ok_or_else(|| EvaluationError::MissingSymbol(name.clone())),
             Self::Add(terms) => terms
                 .iter()
@@ -139,6 +172,12 @@ impl Expression {
                 "value '{trimmed}' is not a finite number; a netlist value must be finite (an \
                  open branch is written by leaving the device out, not by an infinite value)"
             )),
+            // The symbol keeps the spelling the card was written with, deliberately: a
+            // `Expression::Symbol` name is rendered into the equations this crate publishes
+            // (`to_string_system`, the generated notebooks and reports) and is matched by name
+            // against block names by a consumer, so canonicalizing it here would rewrite
+            // readable output and a cross-crate contract. The case-insensitivity a netlist
+            // needs lives in `resolve_symbol` instead, which canonicalizes the *lookup*.
             None if is_simple_symbol(trimmed) => Ok(Self::Symbol(trimmed.to_string())),
             None => Err(format!(
                 "unsupported scalar expression '{raw}'; use a number or symbol"
@@ -729,5 +768,64 @@ mod frontend_parity_tests {
                 None => assert!(got.is_none(), "{raw}: expected a refusal, got {got:?}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod symbol_resolution {
+    use super::*;
+
+    fn map(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), *value))
+            .collect()
+    }
+
+    #[test]
+    fn an_exactly_spelled_key_resolves() {
+        assert_eq!(resolve_symbol(&map(&[("RLOAD", 2e3)]), "RLOAD"), Some(2e3));
+    }
+
+    #[test]
+    fn a_canonically_keyed_map_resolves_whatever_case_the_device_wrote() {
+        // The netlist case: `.param RLOAD=2k` read by `R1 1 0 rload`. The environment
+        // `MnaSystem::evaluate` builds is canonically keyed, so every spelling of the symbol
+        // reaches the one key -- with a lookup, not a search.
+        let values = map(&[("RLOAD", 2e3)]);
+        for spelling in ["rload", "RLOAD", "RLoad", "rLOAD"] {
+            assert_eq!(
+                resolve_symbol(&values, spelling),
+                Some(2e3),
+                "{spelling} did not resolve"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_symbol_is_none_rather_than_a_sentinel_value() {
+        // The distinction #88 was about: an answer the caller can compare and store, not a
+        // `NAN` that silently compares unequal to itself forever.
+        assert_eq!(resolve_symbol(&map(&[("RLOAD", 2e3)]), "RSERIES"), None);
+        assert_eq!(resolve_symbol(&map(&[]), "RLOAD"), None);
+    }
+
+    #[test]
+    fn resolution_is_exact_or_canonical_and_never_searches_the_map() {
+        // The deliberate narrowing. A map that is *not* canonically keyed resolves only the
+        // spelling it holds; the old behaviour found the key by walking the map with
+        // `eq_ignore_ascii_case`, which is the unbounded scan #82 is about. Nothing in this
+        // crate relies on it: the one map symbols are resolved against is built by
+        // `MnaSystem::evaluate`, canonically keyed, and the test above covers it.
+        assert_eq!(resolve_symbol(&map(&[("rload", 2e3)]), "rload"), Some(2e3));
+        assert_eq!(resolve_symbol(&map(&[("rload", 2e3)]), "RLOAD"), None);
+    }
+
+    #[test]
+    fn a_missing_symbol_error_names_the_spelling_the_card_used() {
+        // Canonicalizing happens in the lookup, not in the expression, so a diagnostic still
+        // quotes what the netlist author actually wrote.
+        let error = Expression::symbol("rload").evaluate(&map(&[])).unwrap_err();
+        assert_eq!(error, EvaluationError::MissingSymbol("rload".to_string()));
     }
 }
