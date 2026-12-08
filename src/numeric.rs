@@ -609,12 +609,16 @@ impl NumericMnaSystem {
             let a_as = extract(&self.a, &algebraic_indices, &state_indices);
             let a_aa = extract(&self.a, &algebraic_indices, &algebraic_indices);
             let b_a = extract_rows(&self.b, &algebraic_indices);
-            let solved_as = solve(&a_aa, &a_as, tolerance).map_err(|pivot| {
-                StateSpaceError::singular_algebraic(&self.unknowns, &algebraic_indices, pivot)
-            })?;
-            let solved_b = solve(&a_aa, &b_a, tolerance).map_err(|pivot| {
-                StateSpaceError::singular_algebraic(&self.unknowns, &algebraic_indices, pivot)
-            })?;
+            // One elimination of `a_aa` for both right-hand sides. `solve` eliminates once for
+            // every column it is handed, so the state block and the input block ride through
+            // together and are split apart again below.
+            let state_columns = a_as.cols();
+            let solved =
+                solve(&a_aa, &concatenate_columns(&a_as, &b_a), tolerance).map_err(|pivot| {
+                    StateSpaceError::singular_algebraic(&self.unknowns, &algebraic_indices, pivot)
+                })?;
+            let solved_as = take_columns(&solved, 0, state_columns);
+            let solved_b = take_columns(&solved, state_columns, solved.cols() - state_columns);
             (
                 subtract(&a_ss, &multiply(&a_sa, &solved_as)),
                 subtract(&b_s, &multiply(&a_sa, &solved_b)),
@@ -622,12 +626,19 @@ impl NumericMnaSystem {
         };
 
         let negative_a = a_reduced.map(|value| -*value);
-        let state_a = solve(&k_ss, &negative_a, tolerance).map_err(|pivot| {
+        // One elimination of `k_ss`, for the same reason: `A` and `B` differ only in the
+        // right-hand side.
+        let state_columns = negative_a.cols();
+        let solved = solve(
+            &k_ss,
+            &concatenate_columns(&negative_a, &b_reduced),
+            tolerance,
+        )
+        .map_err(|pivot| {
             StateSpaceError::singular_storage(&self.unknowns, &state_indices, pivot)
         })?;
-        let state_b = solve(&k_ss, &b_reduced, tolerance).map_err(|pivot| {
-            StateSpaceError::singular_storage(&self.unknowns, &state_indices, pivot)
-        })?;
+        let state_a = take_columns(&solved, 0, state_columns);
+        let state_b = take_columns(&solved, state_columns, solved.cols() - state_columns);
 
         Ok(NumericStateSpace {
             a: state_a,
@@ -860,6 +871,36 @@ fn extract_rows(matrix: &Matrix<f64>, rows: &[usize]) -> Matrix<f64> {
     extract(matrix, rows, &columns)
 }
 
+/// Places `right`'s columns after `left`'s, so one [`solve`] covers both right-hand sides.
+///
+/// The two must have the same number of rows, which they do here: both are extracted with the
+/// same index list.
+fn concatenate_columns(left: &Matrix<f64>, right: &Matrix<f64>) -> Matrix<f64> {
+    assert_eq!(left.rows(), right.rows());
+    let mut result = Matrix::filled(left.rows(), left.cols() + right.cols(), 0.0);
+    for row in 0..left.rows() {
+        for col in 0..left.cols() {
+            result[(row, col)] = left[(row, col)];
+        }
+        for col in 0..right.cols() {
+            result[(row, left.cols() + col)] = right[(row, col)];
+        }
+    }
+    result
+}
+
+/// `count` columns of `matrix` starting at `first`: the inverse of
+/// [`concatenate_columns`], used to split a combined solution back into its blocks.
+fn take_columns(matrix: &Matrix<f64>, first: usize, count: usize) -> Matrix<f64> {
+    let mut result = Matrix::filled(matrix.rows(), count, 0.0);
+    for row in 0..matrix.rows() {
+        for col in 0..count {
+            result[(row, col)] = matrix[(row, first + col)];
+        }
+    }
+    result
+}
+
 fn multiply(lhs: &Matrix<f64>, rhs: &Matrix<f64>) -> Matrix<f64> {
     assert_eq!(lhs.cols(), rhs.rows());
     let mut result = Matrix::filled(lhs.rows(), rhs.cols(), 0.0);
@@ -890,6 +931,13 @@ fn subtract(lhs: &Matrix<f64>, rhs: &Matrix<f64>) -> Matrix<f64> {
 /// pivoting. On failure, returns the index (within `coefficients`) of the
 /// column that had no usable pivot, so callers can report which unknown the
 /// singularity localizes to.
+///
+/// A `rhs` of several columns is eliminated once, not once per column, and the columns do not
+/// interact: the pivot search reads only the coefficient block, and every right-hand-side entry
+/// is then divided and updated by the same scalars in the same order whatever its neighbours
+/// are. Handing this one `[X | Y]` therefore returns exactly the values -- to the bit -- that
+/// two calls over `X` and over `Y` would, which is what lets
+/// [`NumericMnaSystem::to_state_space`] eliminate each of its two matrices once (#80).
 fn solve(
     coefficients: &Matrix<f64>,
     rhs: &Matrix<f64>,
@@ -1121,6 +1169,116 @@ mod factorisation_agrees_with_elimination {
             ),
             other => panic!("expected a singular column, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod concatenating_right_hand_sides_changes_no_bit {
+    //! One elimination over `[X | Y]` must answer *to the bit* what two over `X` and `Y` do.
+    //!
+    //! This is the premise of #80's rewrite of `to_state_space`, and the reason that rewrite
+    //! concatenates against this module's Gauss-Jordan instead of routing through the public
+    //! `factor` + `solve_matrix`: a different elimination order would be just as correct and
+    //! would still move the last bits, and `to_state_space` output is consumed by generated
+    //! reports. Asserted on `f64::to_bits`, not a tolerance -- a tolerance would pass for the
+    //! substitution this test exists to rule out.
+
+    use super::{concatenate_columns, solve, take_columns};
+    use crate::matrix::Matrix;
+
+    const TOL: f64 = 1e-12;
+
+    fn matrix(rows: usize, cols: usize, values: &[f64]) -> Matrix<f64> {
+        let mut m = Matrix::filled(rows, cols, 0.0);
+        for (index, value) in values.iter().enumerate() {
+            m[(index / cols, index % cols)] = *value;
+        }
+        m
+    }
+
+    #[test]
+    fn the_split_blocks_are_bit_for_bit_the_separate_solutions() {
+        // Deliberately awkward arithmetic: a zero leading entry forces a row swap, and values
+        // whose ratios are not representable in binary make every division lossy, so an
+        // elimination that reordered anything would show up here.
+        let rows = [
+            [0.0, 2.0, 1.0, -0.3],
+            [4.0, 1.0, -1.0, 7.0],
+            [2.0, -3.0, 5.0, 0.1],
+            [1.0 / 3.0, 0.7, -2.0, 9.0],
+        ];
+        let a = matrix(4, 4, &rows.concat());
+        let left = matrix(4, 2, &[1.0, 0.0, 0.0, 1.0, 1.0 / 7.0, -2.5, 0.0, 11.25]);
+        let right = matrix(4, 1, &[-1.0 / 9.0, 0.0, 3.5, 0.2]);
+
+        let separately_left = solve(&a, &left, TOL).expect("non-singular");
+        let separately_right = solve(&a, &right, TOL).expect("non-singular");
+        let together = solve(&a, &concatenate_columns(&left, &right), TOL).expect("non-singular");
+
+        let split_left = take_columns(&together, 0, left.cols());
+        let split_right = take_columns(&together, left.cols(), together.cols() - left.cols());
+
+        assert_eq!(
+            (split_left.rows(), split_left.cols()),
+            (separately_left.rows(), separately_left.cols())
+        );
+        assert_eq!(
+            (split_right.rows(), split_right.cols()),
+            (separately_right.rows(), separately_right.cols())
+        );
+        for row in 0..a.rows() {
+            for col in 0..left.cols() {
+                assert_eq!(
+                    split_left[(row, col)].to_bits(),
+                    separately_left[(row, col)].to_bits(),
+                    "left block ({row},{col}): {:?} vs {:?}",
+                    split_left[(row, col)],
+                    separately_left[(row, col)]
+                );
+            }
+            for col in 0..right.cols() {
+                assert_eq!(
+                    split_right[(row, col)].to_bits(),
+                    separately_right[(row, col)].to_bits(),
+                    "right block ({row},{col}): {:?} vs {:?}",
+                    split_right[(row, col)],
+                    separately_right[(row, col)]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_singular_coefficient_matrix_still_names_the_same_column() {
+        // The concatenated call must fail where the separate ones failed, or `to_state_space`
+        // would localise a singularity to a different unknown than it used to.
+        let singular = matrix(3, 3, &[1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 1.0, 1.0, 1.0]);
+        let left = matrix(3, 2, &[1.0, 0.0, 2.0, 1.0, 3.0, 0.0]);
+        let right = matrix(3, 1, &[1.0, 2.0, 3.0]);
+
+        let from_left = solve(&singular, &left, TOL).expect_err("rank deficient");
+        let from_right = solve(&singular, &right, TOL).expect_err("rank deficient");
+        let from_both =
+            solve(&singular, &concatenate_columns(&left, &right), TOL).expect_err("rank deficient");
+
+        assert_eq!(from_both, from_left);
+        assert_eq!(from_both, from_right);
+    }
+
+    #[test]
+    fn an_empty_right_hand_side_block_concatenates_and_splits_back_to_nothing() {
+        // A system with no inputs gives `to_state_space` a `B` of zero columns. The combined
+        // solve must then be the state block alone, and the input block must come back empty
+        // rather than panicking on a zero-width matrix.
+        let a = matrix(2, 2, &[2.0, 1.0, 1.0, 3.0]);
+        let left = matrix(2, 2, &[1.0, 0.0, 0.0, 1.0]);
+        let empty = Matrix::filled(2, 0, 0.0);
+
+        let combined = concatenate_columns(&left, &empty);
+        assert_eq!(combined.cols(), left.cols());
+        let solved = solve(&a, &combined, TOL).expect("non-singular");
+        let split_empty = take_columns(&solved, left.cols(), solved.cols() - left.cols());
+        assert_eq!((split_empty.rows(), split_empty.cols()), (2, 0));
     }
 }
 

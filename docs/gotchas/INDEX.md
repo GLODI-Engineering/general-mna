@@ -6,3 +6,4 @@
 |---|---|---|---|---|---|
 | [GOTCHA-001](GOTCHA-001-duplicate-element-name-only-checked-for-unknown-bearing-letters.md) | GOTCHA-001 — A duplicate element name was rejected only when the name became an unknown | high | fixed | src/builder.rs | 2026-11-18 |
 | [GOTCHA-002](GOTCHA-002-wall-clock-comparison-of-two-builds-is-dominated-by-code-layout.md) | GOTCHA-002 — Comparing two builds of this crate by wall clock credits the change with code-layout luck | medium | open | src/numeric.rs, src/expression.rs | 2026-12-08 |
+| [GOTCHA-003](GOTCHA-003-the-public-lu-is-not-a-bit-identical-substitute-for-gauss-jordan.md) | GOTCHA-003 — The public LU is not a bit-identical substitute for this module's Gauss-Jordan | medium | open | src/numeric.rs, src/factor.rs | 2026-12-08 |
