@@ -139,12 +139,15 @@ anyway.
 ## Prevention
 
 - Every gate invocation in this repository is `cargo fmt -p general-mna`, each with a comment
-  saying what the scope is and why `--all` is wrong: `Makefile`'s `test` target,
+  beside it saying what the scope is and why `--all` is wrong: `Makefile`'s `test` target,
   `.pre-commit-config.yaml`'s `cargo-fmt` hook, and `.github/workflows/ci.yml`'s fmt step.
-- `scripts/style-guard.sh` blocks a commit that writes `cargo fmt --all` back into `Makefile`,
-  `.pre-commit-config.yaml`, `.github/workflows/*.yml` or `scripts/*.sh`. Prose may quote it
-  freely — this document has to.
-- `AGENTS.md` states that read-only siblings include formatters.
+- `AGENTS.md` states that read-only siblings include formatters, and that `cargo fmt --all` is
+  never run here.
+- **Nothing mechanical** stops the next contributor from typing `--all` back in. A guard that
+  rejects it in a gate file was written and tested during this change and then left out: the only
+  local-hook script, `scripts/style-guard.sh`, is deliberately gitignored, so a guard added there
+  would protect one machine and never reach review or a clone, while its error message would cite
+  a file the reader cannot find. It needs a tracked script of its own — **#105**.
 
 ## References
 
@@ -155,6 +158,8 @@ anyway.
   it while fmt does not.
 - `docs/journal/2026-09.md` — the earlier note that `cargo fmt --all` loads every member
   manifest of the sibling workspace, recorded before the consequence was understood.
+- Issue #105 — a tracked guard against `cargo fmt --all` returning to a gate file, and the
+  gitignored `style-guard` hook script that blocked putting one here.
 
 ## History
 
