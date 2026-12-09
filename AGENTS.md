@@ -83,6 +83,11 @@ change, also run:
 make artifacts
 ```
 
+Then `git diff --exit-code -- notebooks artifacts`. Both generators are reproducible: the
+notebooks always were, and the PDFs are since #97, so a non-empty diff there is a real change
+to a reported equation rather than the effect of having run the generator. Commit it with the
+source change; never revert it to make the gate quiet.
+
 Use `verify-circuit-model` for any new circuit topology, stamp, state-space
 reduction, transfer function, or averaging change. Numerical agreement alone is
 not proof: derive the expected equations independently and test signs, units,

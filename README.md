@@ -416,6 +416,16 @@ make artifacts
 make test
 ```
 
+Both the notebooks and the reports are reproducible builds: an unchanged model regenerates
+them byte for byte, so `git diff --exit-code -- notebooks artifacts` after `make artifacts`
+answers "did my change move a reported equation?" rather than "did I run the generator?".
+For the PDFs that needs `pdflatex` to be told a fixed instant instead of reading the clock,
+which `scripts/generate_pdfs.py` does with `SOURCE_DATE_EPOCH` — see its comments, the
+`pdflatex` invocation beside them, and
+[GOTCHA-005](docs/gotchas/GOTCHA-005-the-pdf-id-depends-on-the-output-file-name-as-given.md).
+`python/tests/test_pdf_reproducibility.py` keeps that property true; it is skipped where
+`pdflatex` is not installed.
+
 ## Development
 
 The parser dependency is currently a sibling path so local parser work is used

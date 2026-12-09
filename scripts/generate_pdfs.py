@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -12,6 +13,30 @@ from general_mna.converters import SPECS, analyze_converter
 
 ROOT = Path(__file__).resolve().parents[1]
 ARTIFACTS = ROOT / "artifacts"
+
+# `pdflatex` stamps `/CreationDate`, `/ModDate` and an `/ID` derived from them into every PDF
+# it writes, so without a fixed instant the three reports come back with new bytes on every
+# run: same byte count, different trailer, non-empty `git diff`. That made the `make artifacts`
+# drift gate unable to show a real change -- it answered "did you run `make artifacts`?"
+# instead of "did my source change move the reports?" (#97). `SOURCE_DATE_EPOCH` points pdftex
+# at a fixed instant instead of the clock.
+#
+# The value is a constant on purpose. Deriving it from the clock, the source mtimes or the
+# commit date only changes the shape of the drift: the trailer would still differ between two
+# runs of the same unchanged model. It is the reports' own `\date`, 1 August 2026 00:00 UTC,
+# so the embedded creation date and the printed date agree.
+SOURCE_DATE_EPOCH = "1785542400"  # 2026-08-01T00:00:00Z
+
+# Measured on this installation rather than copied from a recipe, because the requirement
+# varies by TeX Live release. With pdfTeX 3.141592653-2.6-1.40.28 (TeX Live 2025/Debian),
+# `SOURCE_DATE_EPOCH` alone already pins `/CreationDate`, `/ModDate`, `/ID` and
+# `\pdfcreationdate`: two runs are byte-identical with and without `FORCE_SOURCE_DATE`.
+# What `FORCE_SOURCE_DATE` adds here is TeX's own `\year`/`\month`/`\day`/`\time`, and so
+# `\today`, which otherwise still follows the wall clock -- verified by compiling a document
+# that prints `\today` both ways. It is set so that a report body which ever prints a date
+# through `\today` cannot reintroduce the drift, and because older pdftex releases need it for
+# the trailer dates as well.
+FORCE_SOURCE_DATE = "1"
 
 PHASE_LAWS = {
     "buck": (
@@ -120,6 +145,50 @@ $L=100\,\mu\mathrm{{H}}$, $C=220\,\mu\mathrm{{F}}$, and $R=12\,\Omega$.
 """
 
 
+def pdflatex_environment() -> dict[str, str]:
+    """Return the environment every `pdflatex` run in this repository uses.
+
+    It is the caller's environment plus the two reproducibility variables, so that an
+    unchanged model recompiles byte-identically.
+    """
+    return {
+        **os.environ,
+        "SOURCE_DATE_EPOCH": SOURCE_DATE_EPOCH,
+        "FORCE_SOURCE_DATE": FORCE_SOURCE_DATE,
+    }
+
+
+def compile_tex(tex_path: Path) -> Path:
+    """Compile one `.tex` file with `pdflatex`, beside it, and return the PDF's path.
+
+    This is the single place `pdflatex` is invoked, so the reproducible environment cannot
+    be applied to some reports and not others.
+
+    `pdflatex` is run *from* the directory holding the `.tex` file, with the bare file name
+    as its argument and no `-output-directory`. That is not cosmetic: pdftex derives the
+    trailer `/ID` from the output file name **as it was given on the command line**, so the
+    earlier `-output-directory /abs/path/to/artifacts` made the PDF bytes depend on where
+    the repository happened to be checked out -- fixing the timestamps alone would have left
+    the drift gate red for every clone at a different path. Measured in
+    [GOTCHA-005](../docs/gotchas/GOTCHA-005-the-pdf-id-depends-on-the-output-file-name-as-given.md).
+    """
+    subprocess.run(
+        [
+            "pdflatex",
+            "-interaction=nonstopmode",
+            "-halt-on-error",
+            tex_path.name,
+        ],
+        check=True,
+        cwd=tex_path.parent,
+        env=pdflatex_environment(),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return tex_path.with_suffix(".pdf")
+
+
 def main() -> None:
     ARTIFACTS.mkdir(parents=True, exist_ok=True)
     for key in SPECS:
@@ -127,21 +196,7 @@ def main() -> None:
         stem = f"{key}_converter_state_space"
         tex_path = ARTIFACTS / f"{stem}.tex"
         tex_path.write_text(tex_report(key, analysis), encoding="utf-8")
-        subprocess.run(
-            [
-                "pdflatex",
-                "-interaction=nonstopmode",
-                "-halt-on-error",
-                "-output-directory",
-                str(ARTIFACTS),
-                str(tex_path),
-            ],
-            check=True,
-            cwd=ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        compile_tex(tex_path)
         print(f"generated artifacts/{stem}.pdf")
 
 
