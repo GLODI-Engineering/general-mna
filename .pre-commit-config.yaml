@@ -37,10 +37,23 @@ repos:
         files: '^docs/gotchas/GOTCHA-.*\.md$'
         pass_filenames: false
 
+      # Scope: exactly this repository's crates -- the single package `general-mna`, whose
+      # targets are its lib (and everything `mod`-reachable from `src/lib.rs`), its
+      # examples and its integration tests. `-p general-mna` is deliberate and `--all` is
+      # wrong here: this crate takes continuous-blocks/pwl-devices
+      # (`../general-simulator`) and general-spice-core (`../spice-lsp`) as path
+      # dependencies, and `cargo fmt --all` walks those path dependencies into the
+      # siblings' own workspaces -- ~100 files across three other repositories, including
+      # crates this one does not depend on. That turned this hook red for a colleague's
+      # uncommitted work next door, and the reflex fix (`cargo fmt --all`, no `--check`)
+      # rewrote files in a repository this one is only allowed to read (#98).
+      # `pass_filenames: false` with `types: [rust]`: the hook runs when any Rust file is
+      # staged and then checks the whole package, so a `mod`-included file that rustfmt
+      # reaches only through `src/lib.rs` is covered either way.
       - id: cargo-fmt
-        name: cargo fmt
+        name: cargo fmt (this package only -- see comment)
         language: system
-        entry: cargo fmt --all -- --check
+        entry: cargo fmt -p general-mna -- --check
         types: [rust]
         pass_filenames: false
 

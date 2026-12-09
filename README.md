@@ -432,10 +432,16 @@ is what a build from crates.io resolves.
 Quality gates:
 
 ```bash
-cargo fmt --all -- --check
+cargo fmt -p general-mna -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 ```
+
+`-p general-mna`, never `cargo fmt --all`: `--all` walks the sibling `path`
+dependencies above into `general-simulator`'s and `spice-lsp`'s own workspaces
+and checks around a hundred files in three other repositories, most of them
+crates this one does not depend on. Formatting those is their repositories'
+job, and `cargo fmt --all` without `--check` *writes* to them.
 
 ### Contributor workflow
 

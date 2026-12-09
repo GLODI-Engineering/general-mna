@@ -60,7 +60,7 @@ needed, close it saying so — do not let it sit so the milestone never ends.
 Run this before opening a pull request. CI runs the same thing.
 
 ```sh
-cargo fmt --all
+cargo fmt -p general-mna
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
@@ -68,6 +68,14 @@ cargo test --workspace
 This crate resolves several sibling repositories as `path` dependencies, so
 a local checkout needs them beside it; CI reproduces that layout explicitly
 (see `.github/workflows/ci.yml`).
+
+Those sibling checkouts are read-only from here, and that is why the first
+line is `-p general-mna` rather than `cargo fmt --all`. `--all` follows the
+path dependencies into the siblings' own workspaces: it reports their
+formatting as this repository's failure — including files a colleague is still
+editing — and without `--check` it rewrites them. `--workspace` on the other
+two lines means something different and is correct: this workspace has exactly
+one member.
 
 ## Reporting a bug
 
