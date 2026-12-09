@@ -1,0 +1,64 @@
+# The contributor licence agreement, checked on every pull request.
+#
+# An outside pull request is asked to agree to CLA.md in a pull request comment. The agreement
+# is stored in this repository, in `signatures/version1/cla.json` -- the action creates that
+# file on the first signature, so it must not be created by hand. Nothing is kept outside this
+# repository and no cross-repository token is needed.
+#
+# Pinned to contributor-assistant/github-action v2.6.1 (the latest release) by its commit SHA,
+# so the version cannot move under us.
+name: CLA
+
+on:
+  # pull_request_target, not pull_request: the signature is committed to this repository's
+  # default branch, and a pull request from a fork cannot be given write access to it.
+  pull_request_target:
+    types: [opened, synchronize, closed]
+  issue_comment:
+    types: [created]
+
+# Stated explicitly, because this repository's default workflow token is read-only.
+permissions:
+  actions: write
+  contents: write # the signature file lives in this repository
+  pull-requests: write
+  statuses: write
+
+jobs:
+  cla:
+    name: The contributor licence is agreed
+    runs-on: ubuntu-latest
+    # Not on the owner's own pull requests: his commits are already his. The allowlist below
+    # says the same to the action, for a comment event, where the payload carries the
+    # commenter rather than the pull request's author.
+    if: >-
+      (github.event_name == 'pull_request_target'
+        && github.event.pull_request.user.login != 'Elvis-codeur')
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request != null
+        && (github.event.comment.body == 'recheck'
+          || github.event.comment.body == 'I have read the Contributor License Agreement in CLA.md and I agree to it.'))
+    steps:
+      # continue-on-error, deliberately: a check about paperwork must never become the thing
+      # that stops every pull request. If the action breaks, is rate-limited or disappears,
+      # this job still ends green and the agreement is collected by hand.
+      - name: Check the agreement
+        continue-on-error: true
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-document: https://github.com/GLODI-Engineering/general-mna/blob/main/CLA.md
+          path-to-signatures: signatures/version1/cla.json
+          branch: main
+          allowlist: Elvis-codeur,bot*
+          # The sentence CLA.md asks a contributor to post, and the one the `if` above
+          # matches. The three must stay the same sentence.
+          custom-pr-sign-comment: I have read the Contributor License Agreement in CLA.md and I agree to it.
+          custom-notsigned-prcomment: >-
+            Thank you for this contribution. Before it can be merged, please read
+            $pathToCLADocument -- a licence grant, not a copyright assignment: you keep the
+            copyright in what you write -- and agree to it by posting the comment below.
+          # The signature file in this repository is the record, so there is no need to lock
+          # a conversation after merging to keep it.
+          lock-pullrequest-aftermerge: false
