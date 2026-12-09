@@ -55,6 +55,20 @@ later nobody can tell which commit it was.
 A milestone closes when its issues do. If an issue in it turns out not to be
 needed, close it saying so — do not let it sit so the milestone never ends.
 
+## Copyright and the contributor licence
+
+The copyright in this project is held by GLODI-Engineering, which is what allows the project to be
+licensed as a whole.
+
+If you are contributing from outside GLODI-Engineering, you must agree to the
+[Contributor License Agreement](CLA.md) before your pull request can be merged. It is a **licence
+grant, not an assignment** — you keep the copyright in what you write, and you grant
+GLODI-Engineering permission to license it, including under terms other than the one this
+repository currently carries.
+
+Agreeing takes one comment on your pull request; `CLA.md` says what to write. One agreement covers
+your later contributions too.
+
 ## The gate
 
 Run this before opening a pull request. CI runs the same thing.
