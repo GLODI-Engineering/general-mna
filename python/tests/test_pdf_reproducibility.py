@@ -7,9 +7,11 @@ that gate reported drift on every single run and therefore carried no informatio
 These tests are what keeps the answer honest -- they compile the committed `.tex` files in a
 scratch directory and fail if the result differs from itself or from the committed PDF.
 
-They are skipped, loudly, where `pdflatex` is not installed. That includes CI, which has no
-TeX install and does not run this suite at all; the check belongs beside the generator, which
-only ever runs on a developer machine.
+They are skipped, loudly, where `pdflatex` is not installed. That includes CI, by decision
+(#107): CI runs this suite through `make test` but installs no TeX, because the committed PDF
+bytes belong to the pdfTeX release that generated them on a developer machine, not to the
+runner image's. The check belongs beside the generator, which only ever runs on a developer
+machine -- see the comment on the `rust-python` job in `.github/workflows/ci.yml`.
 """
 
 import importlib.util

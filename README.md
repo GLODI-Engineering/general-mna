@@ -424,7 +424,8 @@ which `scripts/generate_pdfs.py` does with `SOURCE_DATE_EPOCH` — see its comme
 `pdflatex` invocation beside them, and
 [GOTCHA-005](docs/gotchas/GOTCHA-005-the-pdf-id-depends-on-the-output-file-name-as-given.md).
 `python/tests/test_pdf_reproducibility.py` keeps that property true; it is skipped where
-`pdflatex` is not installed.
+`pdflatex` is not installed, which includes CI by decision (#107) — run it locally before
+pushing a change to a report.
 
 ## Development
 

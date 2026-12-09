@@ -115,8 +115,29 @@ jobs:
       - name: cargo doc
         run: cargo doc --workspace --no-deps
 
+  # This job runs `make test` itself, not a copy of its commands, so the gate AGENTS.md,
+  # README.md and CONTRIBUTING.md document and the check a pull request shows are one gate
+  # (#107). Before #107 CI ran only the cargo half: the Python unittest suite, `compileall`
+  # and `scripts/validate_notebooks.py` -- the checks of the PyO3 binding against SymPy and
+  # the hand derivations, and of the three published notebooks -- never ran on a pull request.
+  #
+  # What this job does NOT cover:
+  # - `python/tests/test_pdf_reproducibility.py` runs and is SKIPPED: the runner has no TeX
+  #   install, and that is a decision, not an oversight. The test compares a rebuild against
+  #   the committed PDF bytes, which belong to the pdfTeX that generated them on a developer
+  #   machine (pdfTeX 1.40.28, TeX Live 2025). Measured for #107 in an ubuntu:24.04 container
+  #   with the distribution's TeX Live 2023 (pdfTeX 1.40.25, plus cm-super, without which the
+  #   reports do not compile at all): all three reports compile, and all three differ from
+  #   the committed bytes. A CI TeX install would therefore fail this check on every pull
+  #   request for a reason unrelated to the change, at the cost of a several-hundred-megabyte
+  #   install per run. The generator only ever runs on a developer machine, and the check
+  #   belongs beside it: the `commit` skill makes `make artifacts` +
+  #   `git diff --exit-code -- notebooks artifacts` the author's step.
+  #   The skip is printed by name in this job's log ("skipped 'pdflatex is not installed'").
+  # - `make artifacts` and the notebook/PDF drift diff (generator runs, author's step).
+  # - Only Python 3.12 and the pinned SymPy/NumPy below, not the range pyproject.toml allows.
   rust-python:
-    name: Rust (build, clippy -- optional python feature)
+    name: make test (the documented gate, Python half included) + python-feature tests
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -170,7 +191,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: rustfmt, clippy
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -187,8 +208,17 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: cargo clippy (python feature)
-        run: cargo clippy --workspace --all-targets --features python -- -D warnings
+      # Pinned for the same reason as the interpreter: a new SymPy or NumPy release would
+      # otherwise turn this job red on a commit that changed nothing here. These are the
+      # versions the gate was last run with locally; raise them deliberately.
+      - name: Install the Python test dependencies
+        run: python -m pip install "sympy==1.14.0" "numpy==2.5.1"
+
+      # Builds the binding (`python/build_binding.sh`, the `binding` prerequisite), then
+      # cargo fmt, cargo clippy --features python, cargo test, the Python unittest suite,
+      # compileall and the notebook validation -- see the `test` target in the Makefile.
+      - name: make test
+        run: make test
 
       - name: cargo test (python feature)
         run: cargo test --workspace --release --features python
