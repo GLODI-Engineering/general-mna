@@ -23,9 +23,11 @@ env:
 # developer machine. The fourth checkout is not a dependency of this crate at all: cargo loads
 # every member manifest of the sibling *workspace* a path dependency belongs to, and
 # general-simulator's CLI member points at `../../../gs-waveform-measurements`, so without it
-# `cargo metadata` (which `cargo fmt --all` runs first) fails before anything is built. All
-# three sibling repositories are public, so the default GITHUB_TOKEN can read them; no extra
-# secret is needed.
+# the full `cargo metadata` resolve that clippy, test and doc each perform fails before
+# anything is built. All three sibling repositories are public, so the default GITHUB_TOKEN
+# can read them; no extra secret is needed.
+#
+# The fmt step is the exception and needs none of them -- see its own comment below.
 
 jobs:
   rust:
@@ -90,8 +92,15 @@ jobs:
         with:
           workspaces: general-mna
 
-      - name: cargo fmt --check
-        run: cargo fmt --all -- --check
+      # Scope: exactly this repository's crates -- the single package `general-mna`. Not
+      # `--all`, which walks this crate's path dependencies into `../general-simulator`'s
+      # and `../spice-lsp`'s own workspaces and checks ~100 files across three other
+      # repositories, most of them crates this one does not depend on (#98). Those crates
+      # are formatted and checked by their own repositories' CI; this step must fail only
+      # for `general-mna`'s own code. `-p general-mna` also needs no sibling checkout at
+      # all, because it resolves with `cargo metadata --no-deps`.
+      - name: cargo fmt --check (this package only -- see comment)
+        run: cargo fmt -p general-mna -- --check
 
       - name: cargo clippy (default features -- no Python build dependency)
         run: cargo clippy --workspace --all-targets -- -D warnings

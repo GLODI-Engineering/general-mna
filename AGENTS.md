@@ -17,7 +17,13 @@ Never bypass a failing hook. Fix the cause.
 
 - `spice-core` is a read-only path dependency from the sibling `spice-lsp`
   repository. Do not edit that repository unless the user explicitly expands
-  the task to it.
+  the task to it. The same holds for `continuous-blocks` and `pwl-devices` in
+  `../general-simulator`, and for `../gs-waveform-measurements`.
+- Read-only includes formatters. Never run `cargo fmt --all` here: it follows
+  those path dependencies into the siblings' own workspaces and, without
+  `--check`, rewrites files in them. Every gate in this repository uses
+  `cargo fmt -p general-mna` for that reason — see
+  [GOTCHA-004](docs/gotchas/GOTCHA-004-cargo-fmt-all-reaches-into-the-sibling-repositories.md).
 - Keep parsing in `spice-core`; keep MNA stamping, reduction, averaging, and
   bindings here.
 - Preserve the equation convention `A X + K dot(X) = B u`, with sources and
