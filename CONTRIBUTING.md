@@ -74,22 +74,34 @@ your later contributions too.
 Run this before opening a pull request. CI runs the same thing.
 
 ```sh
-cargo fmt -p general-mna
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+make test
 ```
+
+That builds the Python binding, then runs `cargo fmt -p general-mna -- --check`,
+`cargo clippy --all-targets --features python -- -D warnings`,
+`cargo test --all-targets`, the Python unittest suite, `compileall` and the
+notebook validation (the `test` target in the `Makefile`). CI's
+`rust-python` job runs `make test` itself, not a copy of its commands, so the
+two cannot drift apart (#107). The `rust` job additionally runs clippy, test
+and doc with default features, which `make test` does not.
+
+Two things are the author's and not CI's, and the job's comment says why:
+`python/tests/test_pdf_reproducibility.py` is skipped in CI because the runner
+has no TeX install, and `make artifacts` followed by
+`git diff --exit-code -- notebooks artifacts` runs only on a developer machine.
+Run both before pushing a change to equations, bindings, notebooks or reports.
 
 This crate resolves several sibling repositories as `path` dependencies, so
 a local checkout needs them beside it; CI reproduces that layout explicitly
 (see `.github/workflows/ci.yml`).
 
-Those sibling checkouts are read-only from here, and that is why the first
-line is `-p general-mna` rather than `cargo fmt --all`. `--all` follows the
+Those sibling checkouts are read-only from here, and that is why the
+formatting check is `cargo fmt -p general-mna` rather than `cargo fmt --all`. `--all` follows the
 path dependencies into the siblings' own workspaces: it reports their
 formatting as this repository's failure — including files a colleague is still
-editing — and without `--check` it rewrites them. `--workspace` on the other
-two lines means something different and is correct: this workspace has exactly
-one member.
+editing — and without `--check` it rewrites them. `--workspace` on CI's clippy,
+test and doc steps means something different and is correct: this workspace
+has exactly one member.
 
 ## Reporting a bug
 
