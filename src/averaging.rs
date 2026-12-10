@@ -67,6 +67,7 @@ pub fn average(phases: &[WeightedPhase<'_>]) -> Result<MnaSystem, AveragingError
         // them would report every component once per phase. Nor would either be useful: an
         // annotation is read by something watching a run — a rating is exceeded at an instant
         // — and an averaged model is a steady-state description rather than a run.
+        identity: crate::system::SystemIdentity::new(),
         annotations: Vec::new(),
     })
 }

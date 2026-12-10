@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let netlist = "V1 in 0 1\nR1 in out R\nC1 out 0 C";
     let symbolic = MnaBuilder::new(Dialect::Ngspice).build_fragment(netlist)?;
 
-    println!("unknowns: {:?}", symbolic.unknowns);
+    println!("unknowns: {:?}", symbolic.unknowns());
     println!("A: {:?}", symbolic.to_string_system().a);
     println!("K: {:?}", symbolic.to_string_system().k);
 

@@ -83,9 +83,9 @@ fn and_the_assembled_system_is_the_series_pair_those_values_describe() {
     // node MID's (1/100 + 1/220) -- the numbers a solver reads, derived independently here
     // rather than copied from a run.
     let system = build_system(TWO_INSTANCES, Dialect::Ngspice).expect("the deck builds");
-    assert_eq!(system.mna.unknowns, vec!["V(A)", "V(MID)", "I(V1)"]);
+    assert_eq!(system.mna.unknowns(), vec!["V(A)", "V(MID)", "I(V1)"]);
     let evaluate = |row: usize, column: usize| {
-        system.mna.a[(row, column)]
+        system.mna.a()[(row, column)]
             .evaluate(&Default::default())
             .unwrap_or_else(|e| panic!("A[{row}][{column}] did not resolve to a number: {e}"))
     };

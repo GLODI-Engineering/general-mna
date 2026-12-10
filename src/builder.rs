@@ -469,6 +469,7 @@ impl MnaBuilder {
             initial_conditions,
             parameter_defaults,
             warnings,
+            identity: crate::system::SystemIdentity::new(),
             annotations,
         })
     }

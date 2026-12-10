@@ -202,8 +202,9 @@ impl MnaSystem {
         let environment = environment.refresh(self, values);
         self.evaluate_sources_into(environment, &mut out.b, &mut out.input_values, &mut out.u)?;
 
+        let same_system = held.as_ref().is_some_and(|held| held.was_filled_from(self));
         match held {
-            Some(held) if held.answers(watched, environment, self.unknowns.len()) => {
+            Some(held) if same_system && held.answers(watched, environment) => {
                 copy_matrix(&held.a, &mut out.a);
                 copy_matrix(&held.k, &mut out.k);
                 *reuses += 1;
@@ -211,7 +212,12 @@ impl MnaSystem {
             _ => {
                 evaluate_matrix_into(&self.a, environment, &mut out.a)?;
                 evaluate_matrix_into(&self.k, environment, &mut out.k)?;
-                Held::store(held, watched, environment, &out.a, &out.k);
+                if !same_system {
+                    // Another system, or the first call: what to watch is this system's
+                    // question, not the one the cache was built or last filled for (#118).
+                    *watched = self.memoryless_symbols().into_iter().collect();
+                }
+                Held::store(held, self, watched, environment, &out.a, &out.k);
                 *rebuilds += 1;
             }
         }
@@ -802,10 +808,14 @@ impl NumericMnaSystem {
 /// [`evaluate_cached`](MnaSystem::evaluate_cached), with the values of the symbols they read.
 ///
 /// Build one per system and keep it for the run. It holds no reference to the system, so pairing
-/// it with a different one is possible. The held matrices' shape is checked against the system
-/// being evaluated, so a system of another order simply rebuilds them; **a different system of
-/// the same order is not detected** and can be served the first system's `A` and `K` (#118).
-/// Build a new cache whenever the system is rebuilt.
+/// it with a different one is possible, and since #118 it is harmless. The cache records the
+/// identity of the system it was filled from: an id no other system ever has, a clone included,
+/// plus that system's edit count, which every `_mut` accessor moves. Each call compares that
+/// record with the system it is handed. A different system, or the same one edited since, is
+/// refilled from scratch, watched symbols included, rather than served the matrices it was
+/// filled with. The check is two integer comparisons; see `Held::was_filled_from`. A caller
+/// alternating two systems on one cache refills on every change of system, so one cache per
+/// system is still the fast arrangement. It is no longer the only correct one.
 ///
 /// Since #94 it also holds the symbol table the last call built, and is what
 /// [`MnaSystem::evaluate_cached_into`] and [`MnaSystem::evaluate_u_cached_into`] keep their
@@ -846,19 +856,20 @@ struct Held {
     snapshot: Vec<Option<f64>>,
     a: Matrix<f64>,
     k: Matrix<f64>,
+    /// The identity and edit count of the system `a` and `k` were evaluated from (#118): see
+    /// [`was_filled_from`](Self::was_filled_from).
+    system: (u64, u64),
 }
 
 impl EvaluationCache {
-    /// A cache for `system`, watching the symbols its `A` and `K` read.
-    pub fn new(system: &MnaSystem) -> Self {
-        Self {
-            watched: system.memoryless_symbols().into_iter().collect(),
-            held: None,
-            reuses: 0,
-            rebuilds: 0,
-            environment: EnvironmentMemo::default(),
-            sources: SourceScratch::default(),
-        }
+    /// An empty cache, to be filled by the first call that uses it.
+    ///
+    /// `system` is no longer read (#118): the cache learns the system it serves, and the symbols
+    /// that system's `A` and `K` read, from the first call that fills it, and again from any
+    /// later call handed a different system. Kept as the constructor every caller already uses;
+    /// [`EvaluationCache::default`] is the same thing.
+    pub fn new(_system: &MnaSystem) -> Self {
+        Self::default()
     }
 
     /// How many calls rebuilt the symbol table, of every call that used this cache:
@@ -897,31 +908,36 @@ impl EvaluationCache {
 }
 
 impl Held {
-    /// Whether these matrices answer for `environment`: they are this system's shape and every
-    /// watched symbol still has the value it had when they were built.
+    /// Whether these matrices were evaluated from `system`, unedited since: the same identity
+    /// and the same edit count.
     ///
-    /// `order` is checked because an absent symbol now compares equal to itself: a cache paired
-    /// with a *different* system, which [`EvaluationCache`]'s own documentation calls possible,
-    /// used to be saved from reuse by the `NAN` that never matched. The shape check replaces
-    /// that accident with a reason.
-    fn answers(
-        &self,
-        watched: &[String],
-        environment: &BTreeMap<String, f64>,
-        order: usize,
-    ) -> bool {
-        self.a.rows() == order
-            && watched
-                .iter()
-                .zip(&self.snapshot)
-                .all(|(symbol, previous)| resolve_symbol(environment, symbol) == *previous)
+    /// Two integer comparisons, which is the point. Before #118 nothing told the cache which
+    /// system it was handed, so a different system of the same order was served the first
+    /// one's `A` and `K`. Comparing the symbolic matrices by content fixed that and cost a quarter
+    /// to a third of a cached call on an order-12 deck. An address could not replace it: the next
+    /// system can land at a dropped one's address, and an edit in place moves none. So the
+    /// system carries an id that is never reused, a clone gets a new one, and every `_mut`
+    /// accessor counts an edit -- see [`MnaSystem`]'s "Why the fields are private".
+    fn was_filled_from(&self, system: &MnaSystem) -> bool {
+        self.system == system.identity()
     }
 
-    /// Holds `a` and `k`, and the watched symbols' values in `environment`, in `slot` --
-    /// overwriting the matrices already held there when they are the same shape, so that a
-    /// rebuild on a value change does not allocate either.
+    /// Whether these matrices answer for `environment`: every watched symbol still has the value
+    /// it had when they were built. Whether they are this system's at all is
+    /// [`was_filled_from`](Self::was_filled_from)'s question, asked first.
+    fn answers(&self, watched: &[String], environment: &BTreeMap<String, f64>) -> bool {
+        watched
+            .iter()
+            .zip(&self.snapshot)
+            .all(|(symbol, previous)| resolve_symbol(environment, symbol) == *previous)
+    }
+
+    /// Holds `a` and `k`, evaluated from `system`, and the watched symbols' values in
+    /// `environment`, in `slot` -- overwriting the matrices already held there when they are the
+    /// same shape, so that a rebuild on a value change does not allocate either.
     fn store(
         slot: &mut Option<Held>,
+        system: &MnaSystem,
         watched: &[String],
         environment: &BTreeMap<String, f64>,
         a: &Matrix<f64>,
@@ -936,12 +952,14 @@ impl Held {
                 held.snapshot.extend(snapshot);
                 copy_matrix(a, &mut held.a);
                 copy_matrix(k, &mut held.k);
+                held.system = system.identity();
             }
             None => {
                 *slot = Some(Held {
                     snapshot: snapshot.collect(),
                     a: a.clone(),
                     k: k.clone(),
+                    system: system.identity(),
                 })
             }
         }
@@ -1833,7 +1851,7 @@ mod evaluate_cached_agrees_with_evaluate {
         // Keyed canonically, because that is how `parameter_defaults` is keyed now -- the
         // builder normalizes a `.param` name on insertion, so that one spelling decides and
         // every lookup can be a lookup rather than a case-insensitive search (#82, #88).
-        system.parameter_defaults.insert(
+        system.parameter_defaults_mut().insert(
             "RTOTAL".to_string(),
             crate::Expression::Multiply(vec![
                 crate::Expression::Symbol("rbase".to_string()),
@@ -2475,5 +2493,176 @@ mod the_into_forms_agree_with_evaluate_bit_for_bit {
             ),
             "a cached step replaced a buffer instead of writing into it"
         );
+    }
+
+    /// #118: two systems of the same order, one cache. Every call -- the owned and the `_into`
+    /// form alike -- must equal `evaluate` of the system it was handed, bit for bit, whichever
+    /// system the cache was last filled from.
+    fn assert_one_cache_serves_each_system(first: &MnaSystem, second: &MnaSystem) {
+        assert_eq!(
+            first.order(),
+            second.order(),
+            "the fixture must keep the order"
+        );
+        let v = BTreeMap::new();
+        let mut cache = EvaluationCache::new(first);
+        let mut out = NumericMnaSystem::default();
+        for (round, system) in [first, second, second, first, first, second]
+            .into_iter()
+            .enumerate()
+        {
+            let expected = system.evaluate(&v).unwrap();
+            system
+                .evaluate_cached_into(&v, &mut cache, &mut out)
+                .unwrap();
+            assert_identical(&expected, &out, &format!("call {round}, into"));
+            let owned = system.evaluate_cached(&v, &mut cache).unwrap();
+            assert_identical(&expected, &owned, &format!("call {round}, owned"));
+        }
+        // Four changes of system, so four fills; every other call is answered.
+        assert_eq!((cache.rebuilds(), cache.reuses()), (4, 8));
+    }
+
+    #[test]
+    fn a_cache_handed_another_system_of_the_same_order_does_not_serve_its_a() {
+        // The issue's reproduction: the same symbols (none) and values, `R1` a different
+        // constant, so the snapshot of watched values cannot tell the two apart.
+        assert_one_cache_serves_each_system(
+            &system("V1 in 0 12\nR1 in out 100\nR2 out 0 1k"),
+            &system("V1 in 0 12\nR1 in out 200\nR2 out 0 1k"),
+        );
+    }
+
+    #[test]
+    fn a_cache_handed_another_system_of_the_same_order_does_not_serve_its_k() {
+        assert_one_cache_serves_each_system(
+            &system("V1 in 0 12\nR1 in out 100\nC1 out 0 1u"),
+            &system("V1 in 0 12\nR1 in out 100\nC1 out 0 2u"),
+        );
+    }
+
+    #[test]
+    fn a_cache_handed_a_system_reading_a_symbol_the_first_does_not_watches_that_symbol() {
+        // The second system's `A` reads `rload`, which the first one's does not: a cache still
+        // watching the first system's symbols would never see `rload` move.
+        let first = system(".param rload=1k\nV1 in 0 12\nR1 in out 100\nR2 out 0 1k");
+        let second = system(".param rload=1k\nV1 in 0 12\nR1 in out 100\nR2 out 0 {rload}");
+        assert_one_cache_serves_each_system(&first, &second);
+
+        let mut cache = EvaluationCache::new(&first);
+        let mut out = NumericMnaSystem::default();
+        first
+            .evaluate_cached_into(&BTreeMap::new(), &mut cache, &mut out)
+            .unwrap();
+        for rload in [1e3, 2e3, 3e3] {
+            let v: BTreeMap<String, f64> = [("rload".to_string(), rload)].into();
+            second
+                .evaluate_cached_into(&v, &mut cache, &mut out)
+                .unwrap();
+            assert_identical(
+                &second.evaluate(&v).unwrap(),
+                &out,
+                &format!("rload={rload}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_system_edited_in_place_is_a_different_system() {
+        // The same object, the same buffers, one cell rewritten: nothing an address could tell
+        // apart, which is why `a_mut` counts an edit.
+        let mut system = system("V1 in 0 12\nR1 in out 100\nR2 out 0 1k");
+        let v = BTreeMap::new();
+        let mut cache = EvaluationCache::new(&system);
+        let mut out = NumericMnaSystem::default();
+        system
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        let cell = system
+            .a_mut()
+            .as_mut_slice()
+            .iter_mut()
+            .find(|cell| !matches!(cell, crate::Expression::Constant(value) if *value == 0.0))
+            .unwrap();
+        *cell = crate::Expression::Constant(-0.0);
+        system
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_identical(&system.evaluate(&v).unwrap(), &out, "edited in place");
+        assert_eq!(cache.rebuilds(), 2);
+    }
+
+    #[test]
+    fn a_new_system_at_a_dropped_systems_address_is_refilled() {
+        // One binding, assigned twice: the second system is moved into the very slot the first
+        // one occupied, so an address-keyed cache would take it for the first.
+        let v = BTreeMap::new();
+        let mut cache = EvaluationCache::new(&system("V1 in 0 12\nR1 in out 100\nR2 out 0 1k"));
+        let mut out = NumericMnaSystem::default();
+        let mut slot = system("V1 in 0 12\nR1 in out 100\nR2 out 0 1k");
+        slot.evaluate_cached_into(&v, &mut cache, &mut out).unwrap();
+        let address = std::ptr::addr_of!(slot);
+
+        slot = system("V1 in 0 12\nR1 in out 200\nR2 out 0 1k");
+        assert_eq!(
+            address,
+            std::ptr::addr_of!(slot),
+            "the fixture must reuse the address"
+        );
+        slot.evaluate_cached_into(&v, &mut cache, &mut out).unwrap();
+        assert_identical(
+            &slot.evaluate(&v).unwrap(),
+            &out,
+            "second system, same address",
+        );
+        assert_eq!((cache.rebuilds(), cache.reuses()), (2, 0));
+    }
+
+    #[test]
+    fn a_clone_is_another_system_to_the_cache() {
+        let original = system("V1 in 0 12\nR1 in out 100\nR2 out 0 1k");
+        let v = BTreeMap::new();
+        let mut cache = EvaluationCache::new(&original);
+        let mut out = NumericMnaSystem::default();
+        original
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+
+        // Equal as equations, and still not the system the cache was filled from: the clone can
+        // be edited apart from the original, and is here, after the cache has seen it.
+        let mut copy = original.clone();
+        assert_eq!(copy, original);
+        assert_ne!(copy.identity().0, original.identity().0);
+        copy.evaluate_cached_into(&v, &mut cache, &mut out).unwrap();
+        assert_eq!(cache.rebuilds(), 2, "a clone was answered as its original");
+
+        copy.a_mut().as_mut_slice()[0] = crate::Expression::Constant(1.0);
+        copy.evaluate_cached_into(&v, &mut cache, &mut out).unwrap();
+        assert_identical(&copy.evaluate(&v).unwrap(), &out, "edited clone");
+        original
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_identical(
+            &original.evaluate(&v).unwrap(),
+            &out,
+            "original after the clone",
+        );
+        assert_eq!((cache.rebuilds(), cache.reuses()), (4, 0));
+    }
+
+    #[test]
+    fn an_unedited_system_is_answered_from_the_cache() {
+        // The identity check must not refill when nothing changed, nor on a read accessor.
+        let system = system("V1 in 0 12\nR1 in out 100\nR2 out 0 1k");
+        let v = BTreeMap::new();
+        let mut cache = EvaluationCache::new(&system);
+        let mut out = NumericMnaSystem::default();
+        for _ in 0..3 {
+            let _ = (system.a(), system.k(), system.unknowns());
+            system
+                .evaluate_cached_into(&v, &mut cache, &mut out)
+                .unwrap();
+        }
+        assert_eq!((cache.rebuilds(), cache.reuses()), (1, 2));
     }
 }
