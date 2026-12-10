@@ -19,7 +19,7 @@ fn numeric(
 
 fn index(system: &general_mna::MnaSystem, name: &str) -> usize {
     system
-        .unknowns
+        .unknowns()
         .iter()
         .position(|item| item == name)
         .unwrap()
@@ -32,14 +32,14 @@ fn voltage_divider_builds_expected_descriptor_system() {
         .unwrap();
     let evaluated = numeric(&system, &[]);
 
-    assert_eq!(system.unknowns, ["V(1)", "V(2)", "I(V1)"]);
-    assert_eq!(system.inputs, ["V1"]);
+    assert_eq!(system.unknowns(), ["V(1)", "V(2)", "I(V1)"]);
+    assert_eq!(system.inputs(), ["V1"]);
     assert!((evaluated.a[(0, 0)] - 1.0 / 2000.0).abs() < 1e-15);
     assert!((evaluated.a[(1, 1)] - (1.0 / 2000.0 + 1.0 / 3000.0)).abs() < 1e-15);
     assert_eq!(evaluated.a[(0, 2)], 1.0);
     assert_eq!(evaluated.a[(2, 0)], 1.0);
     assert_eq!(evaluated.b[(2, 0)], 1.0);
-    assert_eq!(system.u[2], Expression::Constant(10.0));
+    assert_eq!(system.u()[2], Expression::Constant(10.0));
 }
 
 #[test]
@@ -139,7 +139,7 @@ fn converter_switch_phases_average_with_duty_ratio() {
         .build_fragment(netlist)
         .unwrap();
 
-    assert!(!on.unknowns.iter().any(|name| name == "V(ctrl)"));
+    assert!(!on.unknowns().iter().any(|name| name == "V(ctrl)"));
     let duty = Expression::symbol("D");
     let complement = Expression::one() - duty.clone();
     let averaged = average(&[
@@ -156,7 +156,7 @@ fn converter_switch_phases_average_with_duty_ratio() {
 
     let input = index(&averaged, "V(in)");
     let switched = index(&averaged, "V(sw)");
-    let expression = averaged.a[(input, switched)].to_string();
+    let expression = averaged.a()[(input, switched)].to_string();
     assert!(expression.contains("D"));
     assert!(expression.contains("Ron"));
     assert!(expression.contains("Roff"));
@@ -202,16 +202,16 @@ fn diode_is_stamped_as_symbolic_conductance_plus_norton_current_source() {
         .build_fragment("D1 1 0 diode_model")
         .unwrap();
 
-    assert_eq!(system.unknowns, ["V(1)"]);
-    assert_eq!(system.inputs, ["D1"]);
-    assert_eq!(system.a[(0, 0)].to_string(), "D1_G");
-    assert_eq!(system.input_values[0].to_string(), "D1_Ioff");
+    assert_eq!(system.unknowns(), ["V(1)"]);
+    assert_eq!(system.inputs(), ["D1"]);
+    assert_eq!(system.a()[(0, 0)].to_string(), "D1_G");
+    assert_eq!(system.input_values()[0].to_string(), "D1_Ioff");
 
     // Node 1 is the only row; B's entry there must be -1 (matching a real `I` source's own
     // sign convention, since the diode's Norton current source is stamped by literally the
     // same `stamp_current_source` function) so that u[0] = B[0][0] * Ioff = -Ioff.
-    assert_eq!(system.b[(0, 0)].to_string(), "-1");
-    assert_eq!(system.u[0].to_string(), "-1 * D1_Ioff");
+    assert_eq!(system.b()[(0, 0)].to_string(), "-1");
+    assert_eq!(system.u()[0].to_string(), "-1 * D1_Ioff");
 
     let evaluated = system
         .evaluate(&BTreeMap::from([
@@ -263,13 +263,13 @@ fn sin_source_is_stamped_as_a_symbol_not_a_baked_literal() {
         .build_fragment("V1 1 0 SIN(0 10 1000 0 0 0)\nR1 1 0 1k")
         .unwrap();
 
-    assert_eq!(system.inputs, ["V1"]);
+    assert_eq!(system.inputs(), ["V1"]);
     // A transient-function source is a symbol referencing its own element name -- not a
     // baked-in literal -- exactly like a PWL diode's `{name}_Ioff` above, so the caller can
     // supply a different numeric value every step.
-    assert_eq!(system.input_values[0].to_string(), "V1");
-    assert_eq!(system.transient_sources.len(), 1);
-    let sin = &system.transient_sources["V1"];
+    assert_eq!(system.input_values()[0].to_string(), "V1");
+    assert_eq!(system.transient_sources().len(), 1);
+    let sin = &system.transient_sources()["V1"];
     // Quarter period of a 1000Hz sine starting at 0: t=250us -> value = 10.
     assert!((sin.value_at(2.5e-4) - 10.0).abs() < 1e-6);
 
@@ -300,8 +300,8 @@ fn plain_dc_source_is_unaffected_by_transient_source_support() {
     let system = MnaBuilder::new(Dialect::Ngspice)
         .build_fragment("V1 1 0 DC 10\nR1 1 0 1k")
         .unwrap();
-    assert_eq!(system.input_values[0].to_string(), "10");
-    assert!(system.transient_sources.is_empty());
+    assert_eq!(system.input_values()[0].to_string(), "10");
+    assert!(system.transient_sources().is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -368,7 +368,7 @@ fn unstamped_devices_keep_their_own_parameter_syntax() {
     let system = MnaBuilder::with_options(Dialect::Ngspice, options)
         .build_fragment("V1 d 0 5\nR1 d 0 1k\nM1 d g s b NMOS L=1u W=10u\n")
         .unwrap();
-    assert_eq!(system.warnings.len(), 1);
+    assert_eq!(system.warnings().len(), 1);
 }
 
 #[test]
@@ -475,8 +475,8 @@ fn a_transient_function_after_a_dc_clause_is_no_longer_dropped() {
     let system = MnaBuilder::new(Dialect::Ngspice)
         .build_fragment("V1 1 0 DC 0 SIN(0 10 1000)\nR1 1 0 1k")
         .unwrap();
-    assert_eq!(system.transient_sources.len(), 1);
-    assert_eq!(system.input_values[0].to_string(), "V1");
+    assert_eq!(system.transient_sources().len(), 1);
+    assert_eq!(system.input_values()[0].to_string(), "V1");
 }
 
 #[test]
@@ -485,7 +485,7 @@ fn an_ac_only_source_has_the_spice_default_dc_value_of_zero() {
     let system = MnaBuilder::new(Dialect::Ngspice)
         .build_fragment("V1 1 0 AC 1\nR1 1 0 1k")
         .unwrap();
-    assert_eq!(system.input_values[0].to_string(), "0");
+    assert_eq!(system.input_values()[0].to_string(), "0");
 }
 
 #[test]
@@ -563,7 +563,7 @@ fn no_ic_means_no_initial_state_at_all() {
     let system = MnaBuilder::new(Dialect::Ngspice)
         .build_fragment("V1 a 0 10\nR1 a b 1000\nC1 b 0 1e-6")
         .unwrap();
-    assert!(system.initial_conditions.is_empty());
+    assert!(system.initial_conditions().is_empty());
     assert_eq!(
         system
             .initial_state(
@@ -612,13 +612,13 @@ fn an_ic_does_not_change_the_system_that_gets_solved() {
     let without = MnaBuilder::new(Dialect::Ngspice)
         .build_fragment("V1 a 0 10\nR1 a b 1000\nC1 b 0 1e-6\nL1 b 0 1e-3")
         .unwrap();
-    assert_eq!(with.unknowns, without.unknowns);
-    assert_eq!(with.a, without.a);
-    assert_eq!(with.k, without.k);
-    assert_eq!(with.b, without.b);
-    assert_eq!(with.u, without.u);
-    assert_eq!(with.initial_conditions.len(), 2);
-    assert!(without.initial_conditions.is_empty());
+    assert_eq!(with.unknowns(), without.unknowns());
+    assert_eq!(with.a(), without.a());
+    assert_eq!(with.k(), without.k());
+    assert_eq!(with.b(), without.b());
+    assert_eq!(with.u(), without.u());
+    assert_eq!(with.initial_conditions().len(), 2);
+    assert!(without.initial_conditions().is_empty());
 }
 
 #[test]
@@ -627,7 +627,7 @@ fn capacitor_ic_assigns_its_own_voltage_and_leaves_everything_else_at_rest() {
     // it. A constrained operating-point solve would answer V(a) = 10, I(V1) = -5 mA here,
     // redistributing the circuit around a value the netlist only ever said about the capacitor.
     let (system, x) = ic_state("V1 a 0 10\nR1 a b 1000\nC1 b 0 1e-6 ic=5");
-    assert_eq!(system.initial_conditions.len(), 1);
+    assert_eq!(system.initial_conditions().len(), 1);
     assert!((x[index(&system, "V(b)")] - 5.0).abs() < 1e-12);
     assert_eq!(x[index(&system, "V(a)")], 0.0);
     assert_eq!(x[index(&system, "I(V1)")], 0.0);
@@ -886,7 +886,7 @@ fn a_dot_ic_node_voltage_is_the_same_assignment_as_ic_on_the_capacitor() {
     // where a start from rest lands (0.01/0.101).
     let (via_field, x_field) = ic_state("V1 a 0 10\nR1 a b 1000\nC1 b 0 1e-6 ic=5");
     let (via_directive, x_directive) = ic_state("V1 a 0 10\nR1 a b 1000\nC1 b 0 1e-6\n.IC V(b)=5");
-    assert_eq!(via_directive.unknowns, via_field.unknowns);
+    assert_eq!(via_directive.unknowns(), via_field.unknowns());
     assert_eq!(x_directive, x_field);
     assert!((x_directive[index(&via_directive, "V(b)")] - 5.0).abs() < 1e-12);
 
@@ -1025,12 +1025,12 @@ fn a_nodeset_is_reported_as_having_no_effect() {
     let system = MnaBuilder::new(Dialect::Ngspice)
         .build_fragment("V1 a 0 10\nR1 a b 1000\nC1 b 0 1e-6\n.NODESET V(b)=5")
         .unwrap();
-    assert!(system.initial_conditions.is_empty());
-    assert_eq!(system.warnings.len(), 1);
+    assert!(system.initial_conditions().is_empty());
+    assert_eq!(system.warnings().len(), 1);
     assert!(
-        system.warnings[0].starts_with("line 4: .NODESET is a hint"),
+        system.warnings()[0].starts_with("line 4: .NODESET is a hint"),
         "{}",
-        system.warnings[0]
+        system.warnings()[0]
     );
 }
 
@@ -1069,7 +1069,7 @@ fn a_registered_field_is_accepted_and_handed_back_verbatim() {
     );
 
     let got: Vec<(&str, &str, &str)> = system
-        .annotations
+        .annotations()
         .iter()
         .map(|a| (a.element.as_str(), a.key.as_str(), a.value.as_str()))
         .collect();
@@ -1086,7 +1086,7 @@ fn a_registered_field_is_accepted_and_handed_back_verbatim() {
 #[test]
 fn an_annotation_carries_the_letter_and_the_line_it_was_written_on() {
     let system = build_with_annotations("V1 a 0 10\nR1 a b 1\nL1 b 0 36u i_max=60\n", &["i_max"]);
-    let annotation = &system.annotations[0];
+    let annotation = &system.annotations()[0];
     assert_eq!(annotation.element, "L1");
     assert_eq!(annotation.device_letter, 'L');
     assert_eq!(annotation.line, 3);
@@ -1104,19 +1104,19 @@ fn an_annotation_does_not_change_a_single_equation() {
         &["i_max", "v_max"],
     );
 
-    assert_eq!(annotated.a, plain.a);
-    assert_eq!(annotated.k, plain.k);
-    assert_eq!(annotated.b, plain.b);
-    assert_eq!(annotated.u, plain.u);
-    assert_eq!(annotated.unknowns, plain.unknowns);
-    assert_eq!(annotated.inputs, plain.inputs);
-    assert_eq!(annotated.input_values, plain.input_values);
-    assert_eq!(annotated.initial_conditions, plain.initial_conditions);
-    assert_eq!(annotated.parameter_defaults, plain.parameter_defaults);
-    assert_eq!(annotated.warnings, plain.warnings);
+    assert_eq!(annotated.a(), plain.a());
+    assert_eq!(annotated.k(), plain.k());
+    assert_eq!(annotated.b(), plain.b());
+    assert_eq!(annotated.u(), plain.u());
+    assert_eq!(annotated.unknowns(), plain.unknowns());
+    assert_eq!(annotated.inputs(), plain.inputs());
+    assert_eq!(annotated.input_values(), plain.input_values());
+    assert_eq!(annotated.initial_conditions(), plain.initial_conditions());
+    assert_eq!(annotated.parameter_defaults(), plain.parameter_defaults());
+    assert_eq!(annotated.warnings(), plain.warnings());
 
-    assert!(plain.annotations.is_empty());
-    assert_eq!(annotated.annotations.len(), 2);
+    assert!(plain.annotations().is_empty());
+    assert_eq!(annotated.annotations().len(), 2);
 }
 
 #[test]
@@ -1125,11 +1125,11 @@ fn registering_a_stamped_field_cannot_shadow_it() {
     // accident still gets an initial condition rather than an annotation. The alternative —
     // registration winning — would silently start a run from rest.
     let system = build_with_annotations("V1 a 0 10\nC1 a 0 1u ic=5\n", &["ic"]);
-    assert_eq!(system.initial_conditions.len(), 1);
+    assert_eq!(system.initial_conditions().len(), 1);
     assert!(
-        system.annotations.is_empty(),
+        system.annotations().is_empty(),
         "ic was taken as an annotation: {:?}",
-        system.annotations
+        system.annotations()
     );
 }
 
@@ -1138,15 +1138,19 @@ fn an_annotation_is_accepted_on_any_device_letter() {
     // The thing annotated is the component, so the letter is not this crate's business. `R`
     // accepts no fields at all today, which makes it the strongest case.
     let system = build_with_annotations("V1 a 0 10 part=LM317\nR1 a 0 50 part=RC0603\n", &["part"]);
-    let letters: Vec<char> = system.annotations.iter().map(|a| a.device_letter).collect();
+    let letters: Vec<char> = system
+        .annotations()
+        .iter()
+        .map(|a| a.device_letter)
+        .collect();
     assert_eq!(letters, vec!['V', 'R']);
 }
 
 #[test]
 fn an_annotation_field_name_is_case_insensitive_like_every_other_field() {
     let system = build_with_annotations("V1 a 0 10\nL1 a 0 36u I_MAX=60\n", &["i_max"]);
-    assert_eq!(system.annotations[0].key, "i_max");
-    assert_eq!(system.annotations[0].value, "60");
+    assert_eq!(system.annotations()[0].key, "i_max");
+    assert_eq!(system.annotations()[0].value, "60");
 }
 
 #[test]
@@ -1158,7 +1162,7 @@ fn an_annotation_value_keeps_its_suffix_and_is_not_parsed() {
         &["i_max", "on_violation"],
     );
     let values: Vec<&str> = system
-        .annotations
+        .annotations()
         .iter()
         .map(|a| a.value.as_str())
         .collect();
@@ -1170,7 +1174,7 @@ fn registering_nothing_leaves_a_netlist_without_annotations() {
     let system = MnaBuilder::new(Dialect::Ngspice)
         .build_fragment("V1 a 0 10\nR1 a 0 1\n")
         .unwrap();
-    assert!(system.annotations.is_empty());
+    assert!(system.annotations().is_empty());
 }
 
 // --- Element names are unique, whatever the device letter -------------------------------------
@@ -1238,8 +1242,8 @@ fn distinct_names_sharing_a_letter_still_build() {
         .build_fragment("V1 a 0 10\nR1 a b 10\nR2 b 0 20\n")
         .unwrap();
     // The divider is still a divider: two resistors, one voltage source, two live nodes.
-    assert!(system.unknowns.iter().any(|u| u == "V(a)"));
-    assert!(system.unknowns.iter().any(|u| u == "V(b)"));
+    assert!(system.unknowns().iter().any(|u| u == "V(a)"));
+    assert!(system.unknowns().iter().any(|u| u == "V(b)"));
 }
 
 #[test]
@@ -1259,5 +1263,5 @@ fn two_instances_of_one_subckt_still_build_because_flattening_prefixes_the_names
     let system = general_mna::build_system(source, Dialect::Ngspice)
         .unwrap()
         .mna;
-    assert!(system.unknowns.iter().any(|u| u == "V(m)"));
+    assert!(system.unknowns().iter().any(|u| u == "V(m)"));
 }

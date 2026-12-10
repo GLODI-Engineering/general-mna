@@ -369,5 +369,5 @@ fn a_capture_drives_a_voltage_source_through_sig2phys() {
     assert!(blocks.iter().any(|block| block.name == "SCOPE"));
     assert!(blocks.iter().any(|block| block.name == "VSRC"));
     // A real circuit was built around it, not just a block graph.
-    assert!(!mna.unknowns.is_empty());
+    assert!(!mna.unknowns().is_empty());
 }

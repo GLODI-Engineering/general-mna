@@ -58,22 +58,134 @@ impl InitialCondition {
 }
 
 /// A symbolic MNA descriptor system.
+///
+/// # Why the fields are private
+///
+/// Until #118 every field was public. An [`EvaluationCache`](crate::EvaluationCache) then had no
+/// cheap way to know which system it was handed: an address is reused once a system is dropped,
+/// and an edit made in place moves no address at all. It had to compare the matrices' content
+/// on every call, which on an order-12 deck cost a quarter to a third of the call. Behind accessors, every
+/// system gets an identity no other system ever has (a [`Clone`] gets a fresh one), and every
+/// `_mut` accessor counts an edit, so the cache can tell "the system I was filled from, unedited"
+/// with two integer comparisons.
+///
+/// Read a field with its accessor (`system.a()`), change one with its `_mut` accessor
+/// (`system.a_mut()`). The edit counter moves when the `_mut` accessor is *called*, before the
+/// borrow it returns is used, so every edit made through that borrow is seen by the next cached
+/// evaluation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MnaSystem {
+    /// See [`MnaSystem::a`].
+    pub(crate) a: Matrix<Expression>,
+    /// See [`MnaSystem::k`].
+    pub(crate) k: Matrix<Expression>,
+    /// See [`MnaSystem::b`].
+    pub(crate) b: Matrix<Expression>,
+    /// See [`MnaSystem::u`].
+    pub(crate) u: Vec<Expression>,
+    /// See [`MnaSystem::unknowns`].
+    pub(crate) unknowns: Vec<String>,
+    /// See [`MnaSystem::inputs`].
+    pub(crate) inputs: Vec<String>,
+    /// See [`MnaSystem::input_values`].
+    pub(crate) input_values: Vec<Expression>,
+    /// See [`MnaSystem::transient_sources`].
+    pub(crate) transient_sources: BTreeMap<String, TransientFunction>,
+    /// See [`MnaSystem::initial_conditions`].
+    pub(crate) initial_conditions: Vec<InitialCondition>,
+    /// See [`MnaSystem::parameter_defaults`].
+    pub(crate) parameter_defaults: BTreeMap<String, Expression>,
+    /// See [`MnaSystem::warnings`].
+    pub(crate) warnings: Vec<String>,
+    /// See [`MnaSystem::annotations`].
+    pub(crate) annotations: Vec<DeviceAnnotation>,
+    /// Which system this is, and how many times it has been edited: see [`SystemIdentity`].
+    pub(crate) identity: SystemIdentity,
+}
+
+/// A per-system id no other system ever carries, plus an edit counter (#118).
+///
+/// Not part of what a system *is*: two systems with the same equations are equal whatever
+/// their identities ([`PartialEq`] here always answers `true`), and a clone is the same
+/// equations under a new id ([`Clone`] here allocates a fresh one). It answers only the
+/// question an [`EvaluationCache`](crate::EvaluationCache) asks -- "is this the system I was
+/// filled from, and has it been edited since" -- which equality cannot answer cheaply.
+#[derive(Debug)]
+pub(crate) struct SystemIdentity {
+    /// Taken from a process-wide counter, so never reused while the process lives -- unlike an
+    /// address, which the next system can land at once this one is dropped.
+    pub(crate) id: u64,
+    /// Bumped by every `_mut` accessor of [`MnaSystem`].
+    pub(crate) generation: u64,
+}
+
+impl SystemIdentity {
+    /// A fresh identity: an id no system has had before, and no edits.
+    pub(crate) fn new() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            // `Relaxed` is enough: uniqueness needs only the atomicity of the increment, not an
+            // ordering with any other memory. A `u64` counted once per system does not wrap.
+            id: NEXT.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
+        }
+    }
+}
+
+impl Clone for SystemIdentity {
+    /// A clone is another system, and can be edited apart from the original: a cache filled
+    /// from one must not answer for the other.
+    fn clone(&self) -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for SystemIdentity {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// A read accessor and a `_mut` accessor per field; the `_mut` one counts the edit.
+macro_rules! accessors {
+    ($($(#[$doc:meta])* $name:ident, $name_mut:ident: $ty:ty => $get:ty;)*) => {
+        impl MnaSystem {
+            $(
+                $(#[$doc])*
+                pub fn $name(&self) -> &$get {
+                    &self.$name
+                }
+
+                #[doc = concat!("[`", stringify!($name), "`](Self::", stringify!($name), "), for editing.")]
+                ///
+                /// Counts as an edit whether or not the borrow is written through: an
+                /// [`EvaluationCache`](crate::EvaluationCache) filled from this system refills on
+                /// its next call.
+                pub fn $name_mut(&mut self) -> &mut $ty {
+                    self.identity.generation += 1;
+                    &mut self.$name
+                }
+            )*
+        }
+    };
+}
+
+accessors! {
     /// Memoryless matrix in `A*x + K*dot(x) = B*u`.
-    pub a: Matrix<Expression>,
+    a, a_mut: Matrix<Expression> => Matrix<Expression>;
     /// Storage matrix in `A*x + K*dot(x) = B*u`.
-    pub k: Matrix<Expression>,
+    k, k_mut: Matrix<Expression> => Matrix<Expression>;
     /// Independent-source incidence matrix.
-    pub b: Matrix<Expression>,
+    b, b_mut: Matrix<Expression> => Matrix<Expression>;
     /// Expanded right-hand-side vector using the source values from the netlist.
-    pub u: Vec<Expression>,
+    u, u_mut: Vec<Expression> => [Expression];
     /// MNA unknown names in matrix order.
-    pub unknowns: Vec<String>,
+    unknowns, unknowns_mut: Vec<String> => [String];
     /// Independent source names in `B` column order.
-    pub inputs: Vec<String>,
+    inputs, inputs_mut: Vec<String> => [String];
     /// Source values in `inputs` order.
-    pub input_values: Vec<Expression>,
+    input_values, input_values_mut: Vec<Expression> => [Expression];
     /// Every `V`/`I` source declared with a `SIN`/`PULSE`/`EXP`/`PWL`/`SFFM` transient
     /// function, keyed by source name — such a source's own `input_values` entry is
     /// `Expression::symbol(name)` (not a baked literal), so the caller must supply
@@ -81,7 +193,7 @@ pub struct MnaSystem {
     /// [`MnaSystem::evaluate`] call, exactly the way a PWL diode's `{name}_Ioff` symbol
     /// already has to be supplied per step — see `transient_source`'s own module doc comment.
     /// Empty for a netlist with no such sources (every existing caller is unaffected).
-    pub transient_sources: BTreeMap<String, TransientFunction>,
+    transient_sources, transient_sources_mut: BTreeMap<String, TransientFunction> => BTreeMap<String, TransientFunction>;
     /// Every `ic=` initial condition declared on a storage element, in netlist order, followed
     /// by every `.IC V(node)=` / `.IC V(n1,n2)=` / `.IC I(inductor)=` assignment, in netlist
     /// order (a `.IC` node voltage is a [`InitialCondition::CapacitorVoltage`] whose second
@@ -92,11 +204,11 @@ pub struct MnaSystem {
     /// equations, and an initial condition is a statement about `x` at one instant, not about
     /// the equations. Turn them into a consistent starting `x` with
     /// [`MnaSystem::initial_state`], which is what a transient run actually needs.
-    pub initial_conditions: Vec<InitialCondition>,
+    initial_conditions, initial_conditions_mut: Vec<InitialCondition> => [InitialCondition];
     /// Defaults collected from `.param` statements.
-    pub parameter_defaults: BTreeMap<String, Expression>,
+    parameter_defaults, parameter_defaults_mut: BTreeMap<String, Expression> => BTreeMap<String, Expression>;
     /// Non-fatal build messages, primarily for deliberately ignored elements.
-    pub warnings: Vec<String>,
+    warnings, warnings_mut: Vec<String> => [String];
     /// Every `key=value` field on a device card whose name the caller registered through
     /// [`BuildOptions::annotate`](crate::BuildOptions::annotate), in netlist order.
     ///
@@ -110,7 +222,7 @@ pub struct MnaSystem {
     /// rating may be a number, an enum or a name, and parsing it belongs to the caller that
     /// registered the field. Empty for a netlist that declares none, which is every netlist
     /// built by a caller that registered nothing.
-    pub annotations: Vec<DeviceAnnotation>,
+    annotations, annotations_mut: Vec<DeviceAnnotation> => [DeviceAnnotation];
 }
 
 /// One registered `key=value` field read off a device card and carried through unexamined.
@@ -133,6 +245,12 @@ pub struct DeviceAnnotation {
 }
 
 impl MnaSystem {
+    /// The system's identity and edit count, as an [`EvaluationCache`](crate::EvaluationCache)
+    /// compares them.
+    pub(crate) fn identity(&self) -> (u64, u64) {
+        (self.identity.id, self.identity.generation)
+    }
+
     /// Number of MNA unknowns.
     pub fn order(&self) -> usize {
         self.unknowns.len()

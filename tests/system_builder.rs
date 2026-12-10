@@ -27,7 +27,7 @@ fn a_plain_electrical_only_deck_still_builds_an_mna_system() {
     assert!(blocks.is_empty());
     assert_eq!(shared_r_on, 0.0);
     // A real MnaSystem was actually built -- not just an empty placeholder.
-    assert!(!mna.unknowns.is_empty());
+    assert!(!mna.unknowns().is_empty());
 }
 
 #[test]
@@ -640,7 +640,7 @@ fn a_dot_ic_directive_reaches_the_mna_system_through_build_system() {
     let source = "V1 a 0 10\nR1 a b 1000\nC1 b 0 1e-6\n.IC V(b)=5\nG kind=gain in=U k=2\n\
                   U kind=const value=1\n";
     let System { mna, .. } = build_system(source, Dialect::Ngspice).unwrap();
-    assert_eq!(mna.initial_conditions.len(), 1);
+    assert_eq!(mna.initial_conditions().len(), 1);
     let x = mna
         .initial_state(
             &std::collections::BTreeMap::new(),
@@ -648,7 +648,7 @@ fn a_dot_ic_directive_reaches_the_mna_system_through_build_system() {
         )
         .unwrap()
         .unwrap();
-    let vb = mna.unknowns.iter().position(|u| u == "V(b)").unwrap();
+    let vb = mna.unknowns().iter().position(|u| u == "V(b)").unwrap();
     assert!((x[vb] - 5.0).abs() < 1e-12);
 }
 
@@ -671,10 +671,10 @@ fn ic_state_through_build_system(source: &str) -> (general_mna::MnaSystem, Vec<f
 }
 
 fn unknown_index(mna: &general_mna::MnaSystem, name: &str) -> usize {
-    mna.unknowns
+    mna.unknowns()
         .iter()
         .position(|u| u == name)
-        .unwrap_or_else(|| panic!("no unknown '{name}' in {:?}", mna.unknowns))
+        .unwrap_or_else(|| panic!("no unknown '{name}' in {:?}", mna.unknowns()))
 }
 
 /// The issue's own deck: the `.IC V(out)=5` inside `filt` used to keep its unmangled name
@@ -716,8 +716,8 @@ fn a_dot_ic_inside_a_subckt_body_starts_where_the_explicit_ic_field_starts() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(via_subckt.unknowns, via_field.unknowns);
-    assert_eq!(via_subckt.initial_conditions.len(), 1);
+    assert_eq!(via_subckt.unknowns(), via_field.unknowns());
+    assert_eq!(via_subckt.initial_conditions().len(), 1);
     assert_eq!(x_subckt, x_field);
     assert!((x_subckt[unknown_index(&via_subckt, "V(b)")] - 5.0).abs() < 1e-12);
 }
@@ -730,7 +730,7 @@ fn a_dot_ic_on_an_internal_subckt_node_binds_to_the_dotted_path_node() {
         "V1 a 0 10\nR1 a b 1000\n.subckt filt in out\nR1 in mid 10\nC1 mid 0 1u\n\
          R2 mid out 10\n.IC V(mid)=5\n.ends\nX1 b c filt\nR3 c 0 1000\n",
     );
-    assert_eq!(mna.initial_conditions.len(), 1);
+    assert_eq!(mna.initial_conditions().len(), 1);
     assert!((x[unknown_index(&mna, "V(X1.mid)")] - 5.0).abs() < 1e-12);
 }
 
@@ -742,11 +742,11 @@ fn a_dot_ic_on_a_subckt_port_binds_to_the_callers_node() {
         "V1 a 0 10\nR1 a b 1000\n.subckt leg in out\nR1 in out 10\nC1 out 0 1u\n\
          .IC V(out,0)=5\n.ends\nX1 b c leg\nR2 c 0 1000\n",
     );
-    assert_eq!(mna.initial_conditions.len(), 1);
+    assert_eq!(mna.initial_conditions().len(), 1);
     assert!(
-        mna.unknowns.iter().all(|u| u != "V(X1.out)"),
+        mna.unknowns().iter().all(|u| u != "V(X1.out)"),
         "{:?}",
-        mna.unknowns
+        mna.unknowns()
     );
     assert!((x[unknown_index(&mna, "V(c)")] - 5.0).abs() < 1e-12);
 }
@@ -759,7 +759,7 @@ fn each_instance_of_a_subckt_gets_its_own_dot_ic() {
         "V1 a 0 10\n.subckt leg in out\nL1 in mid 1e-3\nR1 mid out 10\nC1 mid 0 1u\n\
          .IC V(mid)=5 I(L1)=2\n.ends\nX1 a b leg\nX2 b c leg\nR2 c 0 1000\n",
     );
-    assert_eq!(mna.initial_conditions.len(), 4);
+    assert_eq!(mna.initial_conditions().len(), 4);
     for instance in ["X1", "X2"] {
         let v_mid = x[unknown_index(&mna, &format!("V({instance}.mid)"))];
         let i_l1 = x[unknown_index(&mna, &format!("I({instance}.L1)"))];

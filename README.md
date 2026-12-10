@@ -272,7 +272,7 @@ use general_spice_core::Dialect;
 let netlist = "V1 in 0 1\nR1 in out R\nC1 out 0 C";
 let mna = MnaBuilder::new(Dialect::Ngspice).build_fragment(netlist)?;
 
-assert_eq!(mna.unknowns, ["V(in)", "V(out)", "I(V1)"]);
+assert_eq!(mna.unknowns(), ["V(in)", "V(out)", "I(V1)"]);
 
 let values = BTreeMap::from([
     ("R".to_string(), 1_000.0),

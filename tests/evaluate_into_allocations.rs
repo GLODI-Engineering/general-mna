@@ -117,7 +117,7 @@ fn a_step_the_cache_answers_allocates_nothing() {
             cached,
             0,
             "a cached step of order {} allocated {cached} times",
-            system.unknowns.len()
+            system.unknowns().len()
         );
         assert_eq!(cache.reuses(), 1, "the step measured was not a cached one");
 
@@ -130,7 +130,7 @@ fn a_step_the_cache_answers_allocates_nothing() {
             sources,
             0,
             "evaluate_u_cached_into of order {} allocated {sources} times",
-            system.unknowns.len()
+            system.unknowns().len()
         );
 
         // The control: the owned form of the same cached step does allocate, and more as the
@@ -142,7 +142,7 @@ fn a_step_the_cache_answers_allocates_nothing() {
         assert!(
             owned >= 4,
             "the owned cached step of order {} allocated only {owned} times: is the counter live?",
-            system.unknowns.len()
+            system.unknowns().len()
         );
     }
 }
