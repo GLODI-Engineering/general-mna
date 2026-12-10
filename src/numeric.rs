@@ -959,14 +959,23 @@ fn solve(
     }
 
     for pivot_col in 0..n {
-        let pivot_row = (pivot_col..n)
-            .max_by(|left, right| {
-                augmented[(*left, pivot_col)]
-                    .abs()
-                    .total_cmp(&augmented[(*right, pivot_col)].abs())
-            })
-            .ok_or(pivot_col)?;
-        if augmented[(pivot_row, pivot_col)].abs() <= tolerance {
+        // The same single pass as `factor`'s: a `NaN` or infinite candidate is refused, not
+        // ranked (#110), and `>=` keeps the last of equal magnitudes as the `max_by` it
+        // replaced did. Only the coefficient columns are searched, so a non-finite right-hand
+        // side is never refused here.
+        let mut pivot_row = pivot_col;
+        let mut largest = f64::NEG_INFINITY;
+        for row in pivot_col..n {
+            let magnitude = augmented[(row, pivot_col)].abs();
+            if !magnitude.is_finite() {
+                return Err(pivot_col);
+            }
+            if magnitude >= largest {
+                largest = magnitude;
+                pivot_row = row;
+            }
+        }
+        if largest <= tolerance {
             return Err(pivot_col);
         }
         if pivot_row != pivot_col {
@@ -1168,6 +1177,35 @@ mod factorisation_agrees_with_elimination {
                 "the two solvers localise the singularity to different unknowns"
             ),
             other => panic!("expected a singular column, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn neither_chooses_a_non_finite_pivot_over_a_usable_finite_one() {
+        // #110. `2.0` is a perfectly good pivot for column 0, and the `NaN` below it is the only
+        // reason this system has no answer. `f64::total_cmp` ranks `NaN` above every number, so
+        // a magnitude search built on it *chooses* the `NaN`, and the `<= tolerance` test cannot
+        // refuse it because every comparison against `NaN` is false: the elimination completed
+        // and handed back `NaN` for every unknown, with no error. Both must refuse instead, at
+        // the column the non-finite candidate sits in. An infinite candidate is the same case:
+        // it always wins the search, and dividing by it gives multipliers of exactly zero.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let a = matrix(2, 2, &[2.0, 1.0, bad, 1.0]);
+            assert_eq!(
+                solve(&a, &matrix(2, 1, &[1.0, 1.0]), TOL),
+                Err(0),
+                "the Gauss-Jordan accepted a {bad} pivot candidate"
+            );
+            match factor(&a, TOL) {
+                Err(FactorError::NonFinite { column, row }) => {
+                    assert_eq!(
+                        (column, row),
+                        (0, 1),
+                        "a {bad} candidate was located wrongly"
+                    )
+                }
+                other => panic!("a {bad} pivot candidate gave {other:?}"),
+            }
         }
     }
 }
