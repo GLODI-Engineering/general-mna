@@ -46,16 +46,37 @@ pub(crate) fn normalize_symbol(name: &str) -> String {
 /// is what [`crate::MnaSystem::evaluate`] builds. Neither path walks the map, which is what #82
 /// asked for: the previous fallback was a linear scan with `eq_ignore_ascii_case` on the normal
 /// resolving path, unbounded in the size of the map.
+///
+/// The canonical spelling is built on the stack for any name up to
+/// `INLINE_SYMBOL_BYTES` bytes, rather than as a `String`. This runs for every symbol of every
+/// evaluated cell on every step, and a name spelled other than canonically -- a device's
+/// `{name}_Ioff`, say, which no netlist spells in capitals -- allocated a `String` here each
+/// time, which made a step the cache answers allocate in proportion to the number of devices
+/// (#94). A longer name still takes the allocating path; it finds the same entry.
 pub(crate) fn resolve_symbol(values: &BTreeMap<String, f64>, name: &str) -> Option<f64> {
     if let Some(value) = values.get(name) {
         return Some(*value);
     }
-    let canonical = normalize_symbol(name);
-    if canonical == name {
+    // `normalize_symbol(name) == name` exactly when nothing in it is ASCII lower case.
+    if !name.bytes().any(|byte| byte.is_ascii_lowercase()) {
         return None;
     }
-    values.get(&canonical).copied()
+    if name.len() <= INLINE_SYMBOL_BYTES {
+        let mut buffer = [0u8; INLINE_SYMBOL_BYTES];
+        let canonical = &mut buffer[..name.len()];
+        canonical.copy_from_slice(name.as_bytes());
+        // The same mapping `normalize_symbol` applies, and it changes only ASCII bytes, so the
+        // bytes stay valid UTF-8.
+        canonical.make_ascii_uppercase();
+        let canonical = std::str::from_utf8(canonical).expect("ASCII case mapping keeps UTF-8");
+        return values.get(canonical).copied();
+    }
+    values.get(&normalize_symbol(name)).copied()
 }
+
+/// The longest symbol name [`resolve_symbol`] canonicalizes without allocating. Generous for a
+/// SPICE name: device names with their `_Ioff` suffix are a dozen bytes.
+const INLINE_SYMBOL_BYTES: usize = 64;
 
 impl Expression {
     /// Additive identity.

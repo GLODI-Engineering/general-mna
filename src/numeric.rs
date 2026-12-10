@@ -38,6 +38,26 @@ pub struct NumericMnaSystem {
     pub u: Vec<f64>,
 }
 
+/// An empty system — every matrix `0 x 0`, every vector empty — to hand to
+/// [`MnaSystem::evaluate_into`] or [`MnaSystem::evaluate_cached_into`] the first time.
+///
+/// Those methods size the buffers to the system on the first call and write into them in place
+/// on every call after it, so an empty one is the natural starting point. It holds nothing
+/// that is meaningful until it has been evaluated into.
+impl Default for NumericMnaSystem {
+    fn default() -> Self {
+        Self {
+            a: Matrix::filled(0, 0, 0.0),
+            k: Matrix::filled(0, 0, 0.0),
+            b: Matrix::filled(0, 0, 0.0),
+            unknowns: Vec::new(),
+            inputs: Vec::new(),
+            input_values: Vec::new(),
+            u: Vec::new(),
+        }
+    }
+}
+
 /// Explicit state-space system `dot(x) = A*x + B*u`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct NumericStateSpace {
@@ -60,18 +80,36 @@ impl MnaSystem {
         &self,
         values: &BTreeMap<String, f64>,
     ) -> Result<NumericMnaSystem, EvaluationError> {
-        let environment = self.environment(values);
-        let Sources { b, input_values, u } = self.evaluate_sources(&environment)?;
+        let mut system = NumericMnaSystem::default();
+        self.evaluate_into(values, &mut system)?;
+        Ok(system)
+    }
 
-        Ok(NumericMnaSystem {
-            a: evaluate_matrix(&self.a, &environment)?,
-            k: evaluate_matrix(&self.k, &environment)?,
-            b,
-            unknowns: self.unknowns.clone(),
-            inputs: self.inputs.clone(),
-            input_values,
-            u,
-        })
+    /// [`evaluate`](Self::evaluate), written into `out` instead of returned.
+    ///
+    /// Every matrix and vector of `out` is overwritten in place when it already has this
+    /// system's shape, and resized once when it does not, so a caller evaluating the same system
+    /// repeatedly allocates nothing for the results after the first call. `unknowns` and `inputs`
+    /// are compared first and only written when they differ. Start from
+    /// [`NumericMnaSystem::default`] or from any earlier result.
+    ///
+    /// Equal, bit for bit, to what [`evaluate`](Self::evaluate) returns -- `evaluate` *is* this
+    /// method writing into an empty system, so the two cannot drift apart. On an `Err`, `out`
+    /// holds a partially written evaluation and must not be read.
+    ///
+    /// The symbol table is still rebuilt from `values` on every call; a caller stepping the same
+    /// system wants [`evaluate_cached_into`](Self::evaluate_cached_into), whose cache holds it.
+    pub fn evaluate_into(
+        &self,
+        values: &BTreeMap<String, f64>,
+        out: &mut NumericMnaSystem,
+    ) -> Result<(), EvaluationError> {
+        let environment = self.environment(values);
+        self.evaluate_sources_into(&environment, &mut out.b, &mut out.input_values, &mut out.u)?;
+        evaluate_matrix_into(&self.a, &environment, &mut out.a)?;
+        evaluate_matrix_into(&self.k, &environment, &mut out.k)?;
+        self.write_names(out);
+        Ok(())
     }
 
     /// Evaluates the system, reusing `A` and `K` while the symbols they read are unchanged.
@@ -97,37 +135,89 @@ impl MnaSystem {
     ///
     /// The comparison is one pass over that symbol list; the evaluation it skips is every
     /// stamped cell of both matrices -- two `order x order` fields to walk, of which the
-    /// stamped cells are what `evaluate_matrix` still evaluates since #81.
+    /// stamped cells are what `evaluate_matrix_into` still evaluates since #81.
     pub fn evaluate_cached(
         &self,
         values: &BTreeMap<String, f64>,
         cache: &mut EvaluationCache,
     ) -> Result<NumericMnaSystem, EvaluationError> {
-        let environment = self.environment(values);
-        let Sources { b, input_values, u } = self.evaluate_sources(&environment)?;
+        let mut system = NumericMnaSystem::default();
+        self.evaluate_cached_into(values, cache, &mut system)?;
+        Ok(system)
+    }
 
-        let (a, k) = match cache.reusable(&environment, self.unknowns.len()) {
-            Some((a, k)) => {
-                cache.reuses += 1;
-                (a, k)
-            }
-            None => {
-                let a = evaluate_matrix(&self.a, &environment)?;
-                let k = evaluate_matrix(&self.k, &environment)?;
-                cache.store(&environment, a.clone(), k.clone());
-                (a, k)
-            }
-        };
+    /// [`evaluate_cached`](Self::evaluate_cached), written into `out` instead of returned: the
+    /// form for a caller stepping one system many times (#94).
+    ///
+    /// On a step the cache answers -- `A` and `K` unchanged, the caller's values the same as on
+    /// the previous call -- this allocates nothing. Specifically:
+    ///
+    /// - **`A` and `K`** are copied from the cache into `out`'s existing buffers, rather than
+    ///   cloned into new ones.
+    /// - **`unknowns` and `inputs`** are left untouched when they already match this system,
+    ///   which after the first call they do.
+    /// - **The symbol table** -- the caller's values canonically keyed, plus every resolved
+    ///   `.param` default -- is rebuilt only when the caller's values differ from the previous
+    ///   call's, or this system's `.param` defaults differ from the ones it was built from.
+    /// - **`B`, `input_values` and `u`** are evaluated into `out`'s buffers in place. `B` is
+    ///   still evaluated every step (#93); this changes where it is written, not whether.
+    ///
+    /// A test in `tests/evaluate_into_allocations.rs` counts the allocations of such a step
+    /// with a counting global allocator and asserts there are none.
+    ///
+    /// # Why the symbol table is compared rather than keyed
+    ///
+    /// For the reason [`evaluate_cached`](Self::evaluate_cached) gives for `A` and `K`: a wrong
+    /// key returns no error, it returns a symbol table for a circuit the caller is no longer
+    /// simulating. So nothing here asks the caller to say "the values did not change". The
+    /// cache keeps a copy of the previous call's values and compares every entry, name and bit
+    /// pattern, against the ones passed in -- bit pattern rather than `==`, so `-0.0` against
+    /// `0.0` is a change, as it is to anything downstream that reads a sign, and `NaN` against
+    /// the same `NaN` is not. It does the same, expression by expression, for the system's
+    /// `.param` defaults, because the symbol table is built from those too and a cache can be
+    /// handed a different system. Either comparison failing rebuilds the table exactly as
+    /// [`evaluate`](Self::evaluate) does.
+    ///
+    /// The comparison costs one pass over the caller's map. The rebuild it skips is a fresh
+    /// `BTreeMap` with one canonicalized `String` per entry, plus a pass over the defaults --
+    /// measured at 0.127 s of a 3.45 s run before this existed.
+    ///
+    /// Equal, bit for bit, to [`evaluate`](Self::evaluate) -- tested across a stepped run that
+    /// includes a parameter change and a change of system. On an `Err`, `out` holds a partially
+    /// written evaluation and must not be read; the cache is left consistent.
+    pub fn evaluate_cached_into(
+        &self,
+        values: &BTreeMap<String, f64>,
+        cache: &mut EvaluationCache,
+        out: &mut NumericMnaSystem,
+    ) -> Result<(), EvaluationError> {
+        let EvaluationCache {
+            watched,
+            held,
+            reuses,
+            rebuilds,
+            environment,
+            sources: _,
+        } = cache;
+        let environment = environment.refresh(self, values);
+        self.evaluate_sources_into(environment, &mut out.b, &mut out.input_values, &mut out.u)?;
 
-        Ok(NumericMnaSystem {
-            a,
-            k,
-            b,
-            unknowns: self.unknowns.clone(),
-            inputs: self.inputs.clone(),
-            input_values,
-            u,
-        })
+        match held {
+            Some(held) if held.answers(watched, environment, self.unknowns.len()) => {
+                copy_matrix(&held.a, &mut out.a);
+                copy_matrix(&held.k, &mut out.k);
+                *reuses += 1;
+            }
+            _ => {
+                evaluate_matrix_into(&self.a, environment, &mut out.a)?;
+                evaluate_matrix_into(&self.k, environment, &mut out.k)?;
+                Held::store(held, watched, environment, &out.a, &out.k);
+                *rebuilds += 1;
+            }
+        }
+
+        self.write_names(out);
+        Ok(())
     }
 
     /// The symbols `A` and `K` read, transitively through `parameter_defaults`.
@@ -170,7 +260,55 @@ impl MnaSystem {
     /// was comparable to the first, together about a third of a transient run.
     pub fn evaluate_u(&self, values: &BTreeMap<String, f64>) -> Result<Vec<f64>, EvaluationError> {
         let environment = self.environment(values);
-        Ok(self.evaluate_sources(&environment)?.u)
+        let mut b = Matrix::filled(0, 0, 0.0);
+        let mut input_values = Vec::new();
+        let mut u = Vec::new();
+        self.evaluate_sources_into(&environment, &mut b, &mut input_values, &mut u)?;
+        Ok(u)
+    }
+
+    /// [`evaluate_u`](Self::evaluate_u), written into `u`, with the symbol table and the scratch
+    /// `B` held in `cache`.
+    ///
+    /// The sibling of [`evaluate_cached_into`](Self::evaluate_cached_into) for the second
+    /// evaluation a trapezoidal step makes, of the sources at $t - \Delta t$. It takes the cache
+    /// because the cache is where the things it would otherwise allocate live: the symbol table,
+    /// compared and rebuilt exactly as `evaluate_cached_into` does it, and the `B` and
+    /// `input_values` that `u` is computed from but that this call does not return. It never
+    /// reads or writes the held `A` and `K`, and does not move [`EvaluationCache::reuses`] or
+    /// [`EvaluationCache::rebuilds`].
+    ///
+    /// Both methods share the cache's one held symbol table. A caller alternating them with
+    /// values that differ rebuilds it on each call -- which is what `evaluate_u` does every call
+    /// -- and one alternating them with equal values, as a trapezoidal step with no
+    /// time-varying source does, rebuilds it on neither.
+    ///
+    /// Equal, bit for bit, to `self.evaluate_u(values)`: the two share the code that computes
+    /// `u`. On an `Err`, `u` must not be read.
+    pub fn evaluate_u_cached_into(
+        &self,
+        values: &BTreeMap<String, f64>,
+        cache: &mut EvaluationCache,
+        u: &mut Vec<f64>,
+    ) -> Result<(), EvaluationError> {
+        let EvaluationCache {
+            environment,
+            sources,
+            ..
+        } = cache;
+        let environment = environment.refresh(self, values);
+        self.evaluate_sources_into(environment, &mut sources.b, &mut sources.input_values, u)
+    }
+
+    /// Writes this system's `unknowns` and `inputs` into `out` only where they differ, so a
+    /// caller evaluating into the same `out` step after step copies no names after the first.
+    fn write_names(&self, out: &mut NumericMnaSystem) {
+        if out.unknowns != self.unknowns {
+            out.unknowns.clone_from(&self.unknowns);
+        }
+        if out.inputs != self.inputs {
+            out.inputs.clone_from(&self.inputs);
+        }
     }
 
     /// The symbol table an evaluation runs against: the parameter defaults this system carries,
@@ -210,29 +348,36 @@ impl MnaSystem {
         environment
     }
 
-    /// `B`, the input values, and the `u = B * input_values` they imply.
+    /// `B`, the input values, and the `u = B * input_values` they imply, written into the
+    /// buffers given -- in place when they already have the right length, so a caller reusing
+    /// them allocates nothing.
     ///
-    /// Shared by `evaluate` and `evaluate_u` so the vector cannot differ between them.
-    fn evaluate_sources(
+    /// Shared by every `evaluate*` method so the vector cannot differ between them.
+    fn evaluate_sources_into(
         &self,
         environment: &BTreeMap<String, f64>,
-    ) -> Result<Sources, EvaluationError> {
-        let b = evaluate_matrix(&self.b, environment)?;
-        let input_values: Vec<f64> = self
-            .input_values
-            .iter()
-            .map(|expression| expression.evaluate(environment).unwrap_or(f64::NAN))
-            .collect();
+        b: &mut Matrix<f64>,
+        input_values: &mut Vec<f64>,
+        u: &mut Vec<f64>,
+    ) -> Result<(), EvaluationError> {
+        evaluate_matrix_into(&self.b, environment, b)?;
+        input_values.clear();
+        input_values.extend(
+            self.input_values
+                .iter()
+                .map(|expression| expression.evaluate(environment).unwrap_or(f64::NAN)),
+        );
         let order = self.unknowns.len();
-        let mut u = vec![0.0; order];
-        for row in 0..order {
+        u.clear();
+        u.resize(order, 0.0);
+        for (row, slot) in u.iter_mut().enumerate() {
             for (column, input_value) in input_values.iter().enumerate() {
                 if !input_value.is_nan() {
-                    u[row] += b[(row, column)] * input_value;
+                    *slot += b[(row, column)] * input_value;
                 }
             }
         }
-        Ok(Sources { b, input_values, u })
+        Ok(())
     }
 }
 
@@ -657,8 +802,15 @@ impl NumericMnaSystem {
 /// [`evaluate_cached`](MnaSystem::evaluate_cached), with the values of the symbols they read.
 ///
 /// Build one per system and keep it for the run. It holds no reference to the system, so pairing
-/// it with a different one is possible -- and harmless: the held matrices' shape is checked
-/// against the system being evaluated, so they are simply rebuilt.
+/// it with a different one is possible. The held matrices' shape is checked against the system
+/// being evaluated, so a system of another order simply rebuilds them; **a different system of
+/// the same order is not detected** and can be served the first system's `A` and `K` (#118).
+/// Build a new cache whenever the system is rebuilt.
+///
+/// Since #94 it also holds the symbol table the last call built, and is what
+/// [`MnaSystem::evaluate_cached_into`] and [`MnaSystem::evaluate_u_cached_into`] keep their
+/// scratch in. That table, unlike the matrices, is validated against the system too: see
+/// [`evaluate_cached_into`](MnaSystem::evaluate_cached_into).
 ///
 /// # Whether it is working
 ///
@@ -675,6 +827,10 @@ pub struct EvaluationCache {
     held: Option<Held>,
     reuses: usize,
     rebuilds: usize,
+    /// The symbol table the last call built, and what it was built from (#94).
+    environment: EnvironmentMemo,
+    /// Buffers [`MnaSystem::evaluate_u_cached_into`] computes `u` from and does not return.
+    sources: SourceScratch,
 }
 
 /// The matrices a cache holds, and the values the watched symbols had when they were built.
@@ -700,7 +856,21 @@ impl EvaluationCache {
             held: None,
             reuses: 0,
             rebuilds: 0,
+            environment: EnvironmentMemo::default(),
+            sources: SourceScratch::default(),
         }
+    }
+
+    /// How many calls rebuilt the symbol table, of every call that used this cache:
+    /// [`MnaSystem::evaluate_cached`], [`MnaSystem::evaluate_cached_into`] and
+    /// [`MnaSystem::evaluate_u_cached_into`] alike.
+    ///
+    /// One is the floor, as for [`rebuilds`](Self::rebuilds). A run whose values map is the
+    /// same from one step to the next should stay near it; one that rebuilds on every call is
+    /// handing in a map that changes every call -- a time-varying source's value, typically --
+    /// and is paying the comparison for nothing.
+    pub fn environment_rebuilds(&self) -> usize {
+        self.environment.rebuilds
     }
 
     /// How many [`MnaSystem::evaluate_cached`] calls were answered from the held `A` and `K`.
@@ -719,44 +889,6 @@ impl EvaluationCache {
         self.rebuilds
     }
 
-    /// The held matrices, if they are this system's shape and every watched symbol still has
-    /// the value it had when they were built. `None` while the cache is cold, which is a state
-    /// of its own rather than a comparison arranged to fail.
-    ///
-    /// `order` is checked because an absent symbol now compares equal to itself: a cache paired
-    /// with a *different* system, which this type's own documentation calls possible, used to be
-    /// saved from reuse by the `NAN` that never matched. The shape check replaces that accident
-    /// with a reason.
-    fn reusable(
-        &self,
-        environment: &BTreeMap<String, f64>,
-        order: usize,
-    ) -> Option<(Matrix<f64>, Matrix<f64>)> {
-        let held = self.held.as_ref()?;
-        if held.a.rows() != order {
-            return None;
-        }
-        let unchanged = self
-            .watched
-            .iter()
-            .zip(&held.snapshot)
-            .all(|(symbol, previous)| resolve_symbol(environment, symbol) == *previous);
-        unchanged.then(|| (held.a.clone(), held.k.clone()))
-    }
-
-    fn store(&mut self, environment: &BTreeMap<String, f64>, a: Matrix<f64>, k: Matrix<f64>) {
-        self.held = Some(Held {
-            snapshot: self
-                .watched
-                .iter()
-                .map(|symbol| resolve_symbol(environment, symbol))
-                .collect(),
-            a,
-            k,
-        });
-        self.rebuilds += 1;
-    }
-
     /// Whether anything is held yet. For tests, which is how the reuse is observed at all.
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
@@ -764,12 +896,210 @@ impl EvaluationCache {
     }
 }
 
-/// What an evaluation of the source side produces: `B`, the input values, and the `u` they
-/// imply. Shared by `evaluate` and `evaluate_u` so the vector cannot differ between them.
-struct Sources {
+impl Held {
+    /// Whether these matrices answer for `environment`: they are this system's shape and every
+    /// watched symbol still has the value it had when they were built.
+    ///
+    /// `order` is checked because an absent symbol now compares equal to itself: a cache paired
+    /// with a *different* system, which [`EvaluationCache`]'s own documentation calls possible,
+    /// used to be saved from reuse by the `NAN` that never matched. The shape check replaces
+    /// that accident with a reason.
+    fn answers(
+        &self,
+        watched: &[String],
+        environment: &BTreeMap<String, f64>,
+        order: usize,
+    ) -> bool {
+        self.a.rows() == order
+            && watched
+                .iter()
+                .zip(&self.snapshot)
+                .all(|(symbol, previous)| resolve_symbol(environment, symbol) == *previous)
+    }
+
+    /// Holds `a` and `k`, and the watched symbols' values in `environment`, in `slot` --
+    /// overwriting the matrices already held there when they are the same shape, so that a
+    /// rebuild on a value change does not allocate either.
+    fn store(
+        slot: &mut Option<Held>,
+        watched: &[String],
+        environment: &BTreeMap<String, f64>,
+        a: &Matrix<f64>,
+        k: &Matrix<f64>,
+    ) {
+        let snapshot = watched
+            .iter()
+            .map(|symbol| resolve_symbol(environment, symbol));
+        match slot {
+            Some(held) => {
+                held.snapshot.clear();
+                held.snapshot.extend(snapshot);
+                copy_matrix(a, &mut held.a);
+                copy_matrix(k, &mut held.k);
+            }
+            None => {
+                *slot = Some(Held {
+                    snapshot: snapshot.collect(),
+                    a: a.clone(),
+                    k: k.clone(),
+                })
+            }
+        }
+    }
+}
+
+/// The symbol table the last cached call built, with the two things it was built from, so the
+/// next call can tell by comparing them whether it would build the same one (#94).
+///
+/// The table is a function of exactly two inputs -- the caller's values map and the system's
+/// `.param` defaults (see [`MnaSystem::environment`]) -- so holding both and comparing both is
+/// what makes reuse safe, not a statement from anyone that they did not change.
+#[derive(Debug, Clone, Default)]
+struct EnvironmentMemo {
+    held: Option<HeldEnvironment>,
+    rebuilds: usize,
+}
+
+#[derive(Debug, Clone)]
+struct HeldEnvironment {
+    values: BTreeMap<String, f64>,
+    defaults: BTreeMap<String, crate::Expression>,
+    environment: BTreeMap<String, f64>,
+}
+
+impl EnvironmentMemo {
+    /// The symbol table for `system` and `values`: the held one when both inputs compare equal
+    /// to what it was built from, a freshly built one otherwise.
+    fn refresh(
+        &mut self,
+        system: &MnaSystem,
+        values: &BTreeMap<String, f64>,
+    ) -> &BTreeMap<String, f64> {
+        let (same_values, same_defaults) = match &self.held {
+            Some(held) => (
+                same_value_map(&held.values, values),
+                same_defaults(&held.defaults, &system.parameter_defaults),
+            ),
+            None => (false, false),
+        };
+        if !(same_values && same_defaults) {
+            let environment = system.environment(values);
+            match &mut self.held {
+                Some(held) => {
+                    if !same_values {
+                        overwrite_value_map(&mut held.values, values);
+                    }
+                    if !same_defaults {
+                        held.defaults.clone_from(&system.parameter_defaults);
+                    }
+                    held.environment = environment;
+                }
+                None => {
+                    self.held = Some(HeldEnvironment {
+                        values: values.clone(),
+                        defaults: system.parameter_defaults.clone(),
+                        environment,
+                    });
+                }
+            }
+            self.rebuilds += 1;
+        }
+        &self
+            .held
+            .as_ref()
+            .expect("held on every path above")
+            .environment
+    }
+}
+
+/// Whether two values maps hold the same names with the same bit patterns.
+///
+/// Bits, not `==`: the symbol table is built from these values and every evaluation reads them,
+/// so the question is whether it would be built *identically*. `-0.0` and `0.0` are `==` and
+/// still evaluate differently under a reciprocal; `NaN` is not `==` to itself and still builds
+/// the same table.
+fn same_value_map(held: &BTreeMap<String, f64>, values: &BTreeMap<String, f64>) -> bool {
+    held.len() == values.len()
+        && held
+            .iter()
+            .zip(values)
+            .all(|((held_name, held_value), (name, value))| {
+                held_value.to_bits() == value.to_bits() && held_name == name
+            })
+}
+
+/// Makes `held` equal to `values`, overwriting the numbers in place when the names are the same
+/// -- which they are on a run whose map has the same entries every step and different values in
+/// them -- and copying the whole map only when they are not.
+fn overwrite_value_map(held: &mut BTreeMap<String, f64>, values: &BTreeMap<String, f64>) {
+    let same_names = held.len() == values.len() && held.keys().eq(values.keys());
+    if same_names {
+        for (slot, value) in held.values_mut().zip(values.values()) {
+            *slot = *value;
+        }
+    } else {
+        held.clone_from(values);
+    }
+}
+
+/// Whether two `.param` default tables are the same expressions, constants compared by bit
+/// pattern for the reason [`same_value_map`] gives.
+fn same_defaults(
+    held: &BTreeMap<String, crate::Expression>,
+    defaults: &BTreeMap<String, crate::Expression>,
+) -> bool {
+    held.len() == defaults.len()
+        && held
+            .iter()
+            .zip(defaults)
+            .all(|((held_name, held_expression), (name, expression))| {
+                held_name == name && same_expression(held_expression, expression)
+            })
+}
+
+fn same_expression(left: &crate::Expression, right: &crate::Expression) -> bool {
+    use crate::Expression::{Add, Constant, Multiply, Reciprocal, Sqrt, Symbol};
+    match (left, right) {
+        (Constant(left), Constant(right)) => left.to_bits() == right.to_bits(),
+        (Symbol(left), Symbol(right)) => left == right,
+        (Add(left), Add(right)) | (Multiply(left), Multiply(right)) => {
+            left.len() == right.len()
+                && left
+                    .iter()
+                    .zip(right)
+                    .all(|(left, right)| same_expression(left, right))
+        }
+        (Reciprocal(left), Reciprocal(right)) | (Sqrt(left), Sqrt(right)) => {
+            same_expression(left, right)
+        }
+        _ => false,
+    }
+}
+
+/// Where [`MnaSystem::evaluate_u_cached_into`] puts the `B` and input values it computes `u`
+/// from, so that they are allocated once rather than per call.
+#[derive(Debug, Clone)]
+struct SourceScratch {
     b: Matrix<f64>,
     input_values: Vec<f64>,
-    u: Vec<f64>,
+}
+
+impl Default for SourceScratch {
+    fn default() -> Self {
+        Self {
+            b: Matrix::filled(0, 0, 0.0),
+            input_values: Vec::new(),
+        }
+    }
+}
+
+/// Copies `source` into `target`, in place when the shapes agree.
+fn copy_matrix(source: &Matrix<f64>, target: &mut Matrix<f64>) {
+    if target.rows() == source.rows() && target.cols() == source.cols() {
+        target.as_mut_slice().copy_from_slice(source.as_slice());
+    } else {
+        *target = source.clone();
+    }
 }
 
 /// Evaluates every entry of `matrix` that holds something, into a buffer already zero.
@@ -786,7 +1116,7 @@ struct Sources {
 /// those without evaluating anything at all, and the cold steps that remain measured **0.058% of
 /// a run** before this change — an order of magnitude under the 0.4% at which this crate's
 /// linear algebra was closed as an optimisation target. `B` is the one of the three that is
-/// evaluated on *every* step, by `evaluate_sources`, and it is where this pays.
+/// evaluated on *every* step, by `evaluate_sources_into`, and it is where this pays.
 ///
 /// Measured in `general-simulator`, `benches/three_leg_bridge.cir`, order 12, fixed 50 ns steps,
 /// 10 ms (200 000 steps), `B` evaluated 200 000 times:
@@ -807,12 +1137,24 @@ struct Sources {
 /// rounding difference: it is a different number to a reciprocal and to anything that reads a
 /// sign. The one case where the two notions of zero differ is therefore evaluated like any other
 /// entry, which is what makes this change bit-for-bit rather than within a tolerance.
-fn evaluate_matrix(
+///
+/// # Into a buffer the caller keeps
+///
+/// `target` is zeroed in place when it already has `matrix`'s shape and replaced by a zeroed
+/// matrix of that shape when it does not, then written cell by cell. Every evaluation in this
+/// crate goes through here, so "a buffer of `+0.0` with the stamped cells written over it" is
+/// one piece of code whether the buffer is fresh or reused (#94).
+fn evaluate_matrix_into(
     matrix: &Matrix<crate::Expression>,
     values: &BTreeMap<String, f64>,
-) -> Result<Matrix<f64>, EvaluationError> {
-    let mut data = vec![0.0; matrix.rows() * matrix.cols()];
-    for (slot, expression) in data.iter_mut().zip(matrix.iter()) {
+    target: &mut Matrix<f64>,
+) -> Result<(), EvaluationError> {
+    if target.rows() == matrix.rows() && target.cols() == matrix.cols() {
+        target.as_mut_slice().fill(0.0);
+    } else {
+        *target = Matrix::filled(matrix.rows(), matrix.cols(), 0.0);
+    }
+    for (slot, expression) in target.as_mut_slice().iter_mut().zip(matrix.iter()) {
         if is_filled_zero(expression) {
             continue;
         }
@@ -820,8 +1162,18 @@ fn evaluate_matrix(
         evaluated_cells::record();
         *slot = expression.evaluate(values)?;
     }
-    Ok(Matrix::from_vec(matrix.rows(), matrix.cols(), data)
-        .expect("mapping a matrix preserves its shape"))
+    Ok(())
+}
+
+/// [`evaluate_matrix_into`] a fresh matrix, for the tests that look at one matrix alone.
+#[cfg(test)]
+fn evaluate_matrix(
+    matrix: &Matrix<crate::Expression>,
+    values: &BTreeMap<String, f64>,
+) -> Result<Matrix<f64>, EvaluationError> {
+    let mut evaluated = Matrix::filled(0, 0, 0.0);
+    evaluate_matrix_into(matrix, values, &mut evaluated)?;
+    Ok(evaluated)
 }
 
 /// Whether a cell still holds, bit for bit, the `+0.0` an unstamped cell is filled with.
@@ -1836,6 +2188,292 @@ mod no_cell_holding_zero_is_evaluated {
         assert_eq!(
             evaluate_matrix(&matrix, &BTreeMap::new()),
             Err(EvaluationError::MissingSymbol("missing".to_string()))
+        );
+    }
+}
+
+/// #94: the `_into` forms write the same numbers `evaluate` returns, bit for bit, into buffers
+/// the caller keeps -- across value changes, a parameter change, and a change of system.
+#[cfg(test)]
+mod the_into_forms_agree_with_evaluate_bit_for_bit {
+    use super::*;
+    use crate::{parse_and_flatten, MnaBuilder};
+    use general_spice_core::Dialect;
+
+    fn system(source: &str) -> MnaSystem {
+        let statements = parse_and_flatten(source, Dialect::Ngspice).unwrap();
+        MnaBuilder::new(Dialect::Ngspice)
+            .build_statements(&statements)
+            .unwrap()
+    }
+
+    fn bits(values: &[f64]) -> Vec<u64> {
+        values.iter().map(|value| value.to_bits()).collect()
+    }
+
+    /// Equality of every number by bit pattern -- `==` would pass `-0.0` for `0.0` and fail a
+    /// `NaN` input value against itself -- and of the names.
+    fn assert_identical(expected: &NumericMnaSystem, actual: &NumericMnaSystem, what: &str) {
+        for (name, left, right) in [
+            ("A", &expected.a, &actual.a),
+            ("K", &expected.k, &actual.k),
+            ("B", &expected.b, &actual.b),
+        ] {
+            assert_eq!(
+                (left.rows(), left.cols()),
+                (right.rows(), right.cols()),
+                "{what}: {name} has another shape"
+            );
+            assert_eq!(
+                bits(left.as_slice()),
+                bits(right.as_slice()),
+                "{what}: {name} differs"
+            );
+        }
+        assert_eq!(
+            bits(&expected.input_values),
+            bits(&actual.input_values),
+            "{what}: input_values differ"
+        );
+        assert_eq!(bits(&expected.u), bits(&actual.u), "{what}: u differs");
+        assert_eq!(
+            expected.unknowns, actual.unknowns,
+            "{what}: unknowns differ"
+        );
+        assert_eq!(expected.inputs, actual.inputs, "{what}: inputs differ");
+    }
+
+    /// One switch, as a converter has: closed, it is a zero-volt source and adds a branch
+    /// unknown; open, it is a large resistor. So the two configurations differ in order, which
+    /// is what a gate change does to the system a stepping caller evaluates.
+    fn configuration(closed: bool) -> MnaSystem {
+        let switch = if closed {
+            "VSW in sw 0"
+        } else {
+            "RSW in sw 1e9"
+        };
+        system(&format!(
+            ".param rload=1k\nV1 in 0 SIN(0 10 50)\n{switch}\nD1 sw mid dmodel\n\
+             L1 mid out 1m\nR2 out 0 {{rload}}\nC1 out 0 1u\nD2 0 mid dmodel"
+        ))
+    }
+
+    /// Step `step`'s values: the source and the diodes' Norton currents move every step,
+    /// `rload` moves once, at step 6, and one value is `-0.0` on the steps where it is zero so
+    /// the sign is exercised too.
+    fn values(step: usize) -> BTreeMap<String, f64> {
+        let t = step as f64 * 1e-4;
+        let mut values = BTreeMap::new();
+        values.insert(
+            "V1".to_string(),
+            10.0 * (2.0 * std::f64::consts::PI * 50.0 * t).sin(),
+        );
+        values.insert("D1_G".to_string(), 1e-9);
+        values.insert("D2_G".to_string(), 100.0);
+        values.insert(
+            "D1_Ioff".to_string(),
+            if step.is_multiple_of(3) {
+                -0.0
+            } else {
+                0.1 * step as f64
+            },
+        );
+        values.insert("D2_Ioff".to_string(), 0.0);
+        if step >= 6 {
+            values.insert("rload".to_string(), 47.0);
+        }
+        values
+    }
+
+    #[test]
+    fn across_a_stepped_run_with_a_parameter_change_and_a_switch_configuration_change() {
+        let closed = configuration(true);
+        let open = configuration(false);
+        assert_ne!(
+            closed.unknowns.len(),
+            open.unknowns.len(),
+            "the two configurations have one order, so a change of shape is not exercised"
+        );
+
+        // One `out` per form for the whole run, as a stepping caller keeps them; the cache is
+        // carried across configurations as well, the harder case, which the shape check and
+        // the value comparison have to catch.
+        let mut into = NumericMnaSystem::default();
+        let mut cached_into = NumericMnaSystem::default();
+        let mut u_into = Vec::new();
+        let mut cache = EvaluationCache::new(&closed);
+        let mut fresh_cache = EvaluationCache::new(&closed);
+
+        for step in 0..24 {
+            // Closed for 8 steps, open for 8, closed again: two changes of configuration.
+            let system = if (8..16).contains(&step) {
+                &open
+            } else {
+                &closed
+            };
+            if step == 8 || step == 16 {
+                // And the consumer's own pattern: a new cache per configuration.
+                fresh_cache = EvaluationCache::new(system);
+            }
+            // Each step evaluates twice with the same values, the second time the cached forms'
+            // reuse path.
+            for repeat in 0..2 {
+                let what = format!("step {step}, call {repeat}");
+                let v = values(step);
+                let expected = system.evaluate(&v).unwrap();
+
+                system.evaluate_into(&v, &mut into).unwrap();
+                assert_identical(&expected, &into, &format!("evaluate_into, {what}"));
+
+                system
+                    .evaluate_cached_into(&v, &mut cache, &mut cached_into)
+                    .unwrap();
+                assert_identical(
+                    &expected,
+                    &cached_into,
+                    &format!("evaluate_cached_into, {what}"),
+                );
+
+                let owned = system.evaluate_cached(&v, &mut fresh_cache).unwrap();
+                assert_identical(&expected, &owned, &format!("evaluate_cached, {what}"));
+
+                // The previous step's values, as a trapezoidal step asks for them, through the
+                // same cache as the step's own evaluation.
+                let previous = values(step.saturating_sub(1));
+                system
+                    .evaluate_u_cached_into(&previous, &mut cache, &mut u_into)
+                    .unwrap();
+                assert_eq!(
+                    bits(&system.evaluate_u(&previous).unwrap()),
+                    bits(&u_into),
+                    "evaluate_u_cached_into, {what}"
+                );
+            }
+        }
+        assert!(
+            cache.reuses() > 0 && cache.rebuilds() > 1,
+            "the run did not exercise both the reuse and the rebuild path: {} reuses, {} rebuilds",
+            cache.reuses(),
+            cache.rebuilds()
+        );
+    }
+
+    #[test]
+    fn the_symbol_table_is_rebuilt_only_when_the_values_change() {
+        let system = configuration(true);
+        let mut cache = EvaluationCache::new(&system);
+        let mut out = NumericMnaSystem::default();
+        let mut u = Vec::new();
+
+        system
+            .evaluate_cached_into(&values(1), &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), 1);
+
+        // Same values, by `evaluate_cached_into` and by `evaluate_u_cached_into`: no rebuild.
+        system
+            .evaluate_cached_into(&values(1), &mut cache, &mut out)
+            .unwrap();
+        system
+            .evaluate_u_cached_into(&values(1), &mut cache, &mut u)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), 1);
+
+        // A different value: rebuilt once, then held again.
+        system
+            .evaluate_cached_into(&values(2), &mut cache, &mut out)
+            .unwrap();
+        system
+            .evaluate_cached_into(&values(2), &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), 2);
+
+        // `0.0` to `-0.0` is a change: `==` says otherwise, and the comparison must not.
+        let mut positive = values(1);
+        positive.insert("D1_Ioff".to_string(), 0.0);
+        let mut negative = values(1);
+        negative.insert("D1_Ioff".to_string(), -0.0);
+        system
+            .evaluate_cached_into(&positive, &mut cache, &mut out)
+            .unwrap();
+        let before = cache.environment_rebuilds();
+        system
+            .evaluate_cached_into(&negative, &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), before + 1);
+        assert!(
+            out.input_values
+                .iter()
+                .any(|value| value.to_bits() == (-0.0f64).to_bits()),
+            "the -0.0 Norton current did not reach the input values"
+        );
+
+        // A new name with the same values is a change too.
+        let mut extra = negative.clone();
+        extra.insert("unrelated".to_string(), 1.0);
+        system
+            .evaluate_cached_into(&extra, &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), before + 2);
+    }
+
+    #[test]
+    fn a_cache_handed_a_system_with_other_parameter_defaults_does_not_serve_its_symbol_table() {
+        // The same values map, the same order, a different `.param` default: the symbol table
+        // a keyed cache would reuse holds `rload = 1000` for a system whose `rload` is 2000.
+        let first = system(".param rload=1k\nV1 in 0 12\nR1 in out 100\nR2 out 0 {rload}");
+        let second = system(".param rload=2k\nV1 in 0 12\nR1 in out 100\nR2 out 0 {rload}");
+        let v = BTreeMap::new();
+        let mut cache = EvaluationCache::new(&first);
+        let mut out = NumericMnaSystem::default();
+
+        first
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_identical(&first.evaluate(&v).unwrap(), &out, "first system");
+
+        second
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_identical(&second.evaluate(&v).unwrap(), &out, "second system");
+        assert_eq!(cache.environment_rebuilds(), 2);
+    }
+
+    #[test]
+    fn a_cached_step_writes_into_the_buffers_it_was_given() {
+        // Not the allocation count -- `tests/evaluate_into_allocations.rs` has that -- but the
+        // visible half of it: the same storage, and names left alone.
+        let system = configuration(true);
+        let mut cache = EvaluationCache::new(&system);
+        let mut out = NumericMnaSystem::default();
+        system
+            .evaluate_cached_into(&values(1), &mut cache, &mut out)
+            .unwrap();
+        let storage = (
+            out.a.as_slice().as_ptr(),
+            out.k.as_slice().as_ptr(),
+            out.b.as_slice().as_ptr(),
+            out.u.as_ptr(),
+            out.input_values.as_ptr(),
+            out.unknowns.as_ptr(),
+            out.inputs.as_ptr(),
+        );
+        system
+            .evaluate_cached_into(&values(1), &mut cache, &mut out)
+            .unwrap();
+        assert_eq!((cache.rebuilds(), cache.reuses()), (1, 1));
+        assert_eq!(
+            storage,
+            (
+                out.a.as_slice().as_ptr(),
+                out.k.as_slice().as_ptr(),
+                out.b.as_slice().as_ptr(),
+                out.u.as_ptr(),
+                out.input_values.as_ptr(),
+                out.unknowns.as_ptr(),
+                out.inputs.as_ptr(),
+            ),
+            "a cached step replaced a buffer instead of writing into it"
         );
     }
 }
