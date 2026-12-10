@@ -143,11 +143,14 @@ anyway.
   `.pre-commit-config.yaml`'s `cargo-fmt` hook, and `.github/workflows/ci.yml`'s fmt step.
 - `AGENTS.md` states that read-only siblings include formatters, and that `cargo fmt --all` is
   never run here.
-- **Nothing mechanical** stops the next contributor from typing `--all` back in. A guard that
-  rejects it in a gate file was written and tested during this change and then left out: the only
-  local-hook script, `scripts/style-guard.sh`, is deliberately gitignored, so a guard added there
-  would protect one machine and never reach review or a clone, while its error message would cite
-  a file the reader cannot find. It needs a tracked script of its own — **#105**.
+- `scripts/gate-guard.sh` (tracked, #105) fails if `cargo fmt` with `--all` appears in a gate
+  file — `Makefile`, `.pre-commit-config.yaml`, `.github/workflows/*.yml` or a tracked
+  `scripts/*.sh` — and names `cargo fmt -p general-mna` and this gotcha. It runs as the
+  `gate-guard` pre-commit hook and as CI's `gate-guard` job, with its tests in
+  `scripts/gate-guard-test.sh`. Prose is not scanned, comment lines in the gate files included,
+  so the journal, this file and the comments beside each invocation may still quote the command.
+  Before #105 this guard was written and left out, because the only local-hook script was
+  gitignored and a guard there would have protected one machine.
 
 ## References
 
@@ -158,8 +161,8 @@ anyway.
   it while fmt does not.
 - `docs/journal/2026-09.md` — the earlier note that `cargo fmt --all` loads every member
   manifest of the sibling workspace, recorded before the consequence was understood.
-- Issue #105 — a tracked guard against `cargo fmt --all` returning to a gate file, and the
-  gitignored `style-guard` hook script that blocked putting one here.
+- Issue #105 — the tracked guard against `cargo fmt --all` returning to a gate file.
+- `scripts/gate-guard.sh`, `scripts/gate-guard-test.sh` — the guard and its cases.
 
 ## History
 
@@ -167,3 +170,5 @@ anyway.
   added in the same change. Status `fixed` refers to this repository's gates — the
   `cargo fmt --all` behaviour itself is `cargo-fmt`'s and is unchanged, so a hand-typed
   `cargo fmt --all` here is still live.
+- 2026-12-10: The mechanical guard landed (#105): `scripts/gate-guard.sh`, run from pre-commit
+  and CI.

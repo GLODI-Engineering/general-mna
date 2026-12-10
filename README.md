@@ -457,8 +457,8 @@ job, and `cargo fmt --all` without `--check` *writes* to them.
 ### Contributor workflow
 
 Repository guidance is in [`AGENTS.md`](AGENTS.md). Install the file-hygiene,
-Rust-formatting, Python-compilation, gotcha-index, and Conventional Commit hooks
-once per clone:
+Rust-formatting, Python-compilation, gotcha-index, gate-guard, and Conventional
+Commit hooks once per clone:
 
 ```bash
 pre-commit install --install-hooks
