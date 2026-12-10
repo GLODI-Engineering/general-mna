@@ -30,6 +30,23 @@ env:
 # The fmt step is the exception and needs none of them -- see its own comment below.
 
 jobs:
+  # `cargo fmt --all` walks this crate's path dependencies into the sibling repositories and,
+  # without `--check`, rewrites them (GOTCHA-004), so every gate uses `cargo fmt -p
+  # general-mna`. This job fails if `--all` comes back into a gate file, and runs the guard's
+  # own tests. It needs no sibling checkout and no toolchain (#105).
+  gate-guard:
+    name: Gate guard (gate files scope cargo fmt to general-mna)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out general-mna
+        uses: actions/checkout@v4
+
+      - name: scripts/gate-guard.sh
+        run: bash scripts/gate-guard.sh
+
+      - name: scripts/gate-guard-test.sh
+        run: bash scripts/gate-guard-test.sh
+
   rust:
     name: Rust (fmt, clippy, test -- default features)
     runs-on: ubuntu-latest

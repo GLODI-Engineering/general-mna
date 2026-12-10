@@ -63,10 +63,13 @@ repos:
         entry: python3 -m py_compile
         types: [python]
 
-      - id: style-guard
-        name: local style checks
+      # `cargo fmt -p general-mna` above is the only form a gate may use; this hook fails if
+      # `--all` comes back into a gate file (GOTCHA-004, #105). Prose may still quote it.
+      - id: gate-guard
+        name: gate files scope cargo fmt to general-mna (GOTCHA-004)
         language: system
-        entry: bash scripts/style-guard.sh
+        entry: bash scripts/gate-guard.sh
+        files: '^(Makefile|\.pre-commit-config\.yaml|\.github/workflows/.*\.yml|scripts/.*\.sh)$'
         pass_filenames: false
 
   - repo: https://github.com/compilerla/conventional-pre-commit
