@@ -50,6 +50,20 @@ pub enum FactorError {
         /// The column no usable pivot was found in.
         column: usize,
     },
+    /// A candidate in this column's pivot search was `NaN` or infinite.
+    ///
+    /// Refused rather than ranked (#110). `f64::total_cmp` orders `NaN` above infinity, so a
+    /// magnitude search would *choose* it, and a `NaN` pivot passes every `<= tolerance` test
+    /// because each comparison against `NaN` is false: the factorisation would complete and
+    /// every substitution would return `NaN`. An infinite candidate always wins the search too,
+    /// and dividing by it gives multipliers of exactly zero. The usual source is a closed ideal
+    /// switch stamped as the admittance $1/R_{on}$ at $R_{on} = 0$.
+    NonFinite {
+        /// The column whose pivot search met the candidate.
+        column: usize,
+        /// The row of the working matrix (after any earlier row swaps) the candidate sat in.
+        row: usize,
+    },
     /// The matrix was not square, so there is nothing to factor.
     NotSquare {
         /// The matrix's row count.
@@ -65,6 +79,12 @@ impl std::fmt::Display for FactorError {
             FactorError::Singular { column } => write!(
                 f,
                 "no usable pivot in column {column}: the system is singular at that unknown"
+            ),
+            FactorError::NonFinite { column, row } => write!(
+                f,
+                "a non-finite entry (NaN or infinity) at row {row} of column {column} was a pivot \
+                 candidate: an infinite admittance, such as a zero on-resistance, reaches the \
+                 matrix as one"
             ),
             FactorError::NotSquare { rows, cols } => {
                 write!(
@@ -198,16 +218,27 @@ pub fn factor(a: &Matrix<f64>, tolerance: f64) -> Result<Factored, FactorError> 
     let mut permutation: Vec<usize> = (0..n).collect();
 
     for pivot_col in 0..n {
-        // Partial pivoting on magnitude, the same rule and the same comparison the incumbent
-        // uses, so the two agree about which systems are singular.
-        let pivot_row = (pivot_col..n)
-            .max_by(|left, right| {
-                lu[(*left, pivot_col)]
-                    .abs()
-                    .total_cmp(&lu[(*right, pivot_col)].abs())
-            })
-            .ok_or(FactorError::Singular { column: pivot_col })?;
-        if lu[(pivot_row, pivot_col)].abs() <= tolerance {
+        // Partial pivoting on magnitude, the same rule the incumbent uses, so the two agree
+        // about which systems are singular. One pass both ranks the candidates and refuses a
+        // non-finite one (#110), rather than a check followed by a search. `>=` keeps the
+        // *last* of equal magnitudes, which is what the `max_by` this replaced chose, so every
+        // finite matrix pivots exactly as before.
+        let mut pivot_row = pivot_col;
+        let mut largest = f64::NEG_INFINITY;
+        for row in pivot_col..n {
+            let magnitude = lu[(row, pivot_col)].abs();
+            if !magnitude.is_finite() {
+                return Err(FactorError::NonFinite {
+                    column: pivot_col,
+                    row,
+                });
+            }
+            if magnitude >= largest {
+                largest = magnitude;
+                pivot_row = row;
+            }
+        }
+        if largest <= tolerance {
             return Err(FactorError::Singular { column: pivot_col });
         }
         if pivot_row != pivot_col {
