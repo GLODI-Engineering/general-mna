@@ -1106,7 +1106,7 @@ pub enum BlockKind {
     /// ## Parameters
     /// - `freq=<f64>` — fixed carrier frequency, Hz.
     /// - `in=<signal>` — the duty command, `[0,1]` (clamped internally; no error for a value
-    ///   outside that range).
+    ///   outside that range, but the first one is reported as a warning — see Errors).
     /// - `red=<f64>`, `fed=<f64>` — optional, default `0.0`; rising/falling-edge dead time,
     ///   seconds.
     /// - `outputs=<main,complement>` — optional; defaults to `<name>,<name>_comp`. Exactly 2
@@ -1117,6 +1117,14 @@ pub enum BlockKind {
     ///   exactly 2 entries (main, complement; got <n>)`.
     /// - `red=`/`fed=` present but not a number — the generic `field '<key>' is not a number`
     ///   error.
+    /// - Not an error: a duty outside `[0,1]` is clamped and the run goes on, but
+    ///   general-simulator's CLI reports the **first** such duty per block, once, as a warning
+    ///   with code `duty-out-of-range` (general-simulator#63): one `warning:` line on stderr
+    ///   naming the block, the duty it was asked for and the bound it used, and, when the run
+    ///   writes an event stream (`--events`), one L4 record of severity `warning` carrying the
+    ///   same two numbers as `fields.duty` and `fields.bound`. The block's output is unchanged —
+    ///   it is the output at the clamped duty — and `--fail-on` does not count the warning, so
+    ///   the exit code is the one the run would have had without it.
     ///
     /// ## Netlist form
     /// ```text
@@ -1168,7 +1176,8 @@ pub enum BlockKind {
     ///   thing; applied as a **lead**: conduction begins at $(1 - \text{phase})$ of the
     ///   carrier period, so `0.25` starts the pulse three quarters of the way through the
     ///   period, not one quarter — see the user guide's gate-bindings chapter for the run that
-    ///   shows it), `duty` (`[0,1]`, clamped).
+    ///   shows it), `duty` (`[0,1]`, clamped; the first value outside it is reported as a
+    ///   warning — see Errors).
     /// - `red=<f64>`, `fed=<f64>` — optional, default `0.0`; seconds, converted internally to a
     ///   phase fraction using the current resolved frequency.
     /// - `outputs=<main,complement>` — optional; defaults to `<name>,<name>_comp`.
@@ -1184,6 +1193,12 @@ pub enum BlockKind {
     /// - `outputs=` with a count other than 2 — same error as [`BlockKind::Pwm`]'s own.
     /// - `ic=` outside $0 \le \text{ic} < 1$ — rejected at parse time: `field 'ic' is the initial
     ///   phase in cycles and must satisfy 0 <= ic < 1 (got <value>)`.
+    /// - Not an error: a `duty` input outside `[0,1]` is clamped and the run goes on, with the
+    ///   same once-per-block `duty-out-of-range` warning as [`BlockKind::Pwm`]'s own — one
+    ///   `warning:` line on stderr and, with `--events`, one L4 `warning` record with
+    ///   `fields.duty` and `fields.bound`. Only the third input is watched: a `freq` outside
+    ///   `[f_min, f_max]` is clamped without a warning. The output is unchanged and `--fail-on`
+    ///   does not count the warning.
     ///
     /// ## Netlist form
     /// ```text
@@ -1291,7 +1306,8 @@ pub enum BlockKind {
     /// ## Description
     /// A `table(x, a, b, c, d, ...)`-style lookup: linear interpolation through the fixed
     /// `(x, y)` breakpoints (elementwise for a `Vector` input), clamped — not extrapolated —
-    /// outside the range, holding the nearest endpoint's `y`. Implemented by
+    /// outside the range, holding the nearest endpoint's `y`; the first such read is reported
+    /// as a warning (see Errors). Implemented by
     /// `continuous_blocks::waveform_arithmetic::table`.
     ///
     /// ## Parameters
@@ -1309,6 +1325,15 @@ pub enum BlockKind {
     ///   `table needs at least one point`.
     /// - A missing `in=`/`points=` is the generic `missing field '<key>'` error — see
     ///   [`BlockInstance`]'s own doc comment.
+    /// - Not an error: a read below the first or above the last `x` is answered with that
+    ///   endpoint's `y` and the run goes on, but general-simulator's CLI reports the **first**
+    ///   such read per block, once, as a warning with code `table-input-out-of-range`
+    ///   (general-simulator#63): one `warning:` line on stderr naming the block, the `x` it was
+    ///   read at and the endpoint it went past, and, when the run writes an event stream
+    ///   (`--events`), one L4 record of severity `warning` with `fields.x` and `fields.bound`
+    ///   (plus `fields.index`, the element, for a `Vector` input). The block's output is
+    ///   unchanged and `--fail-on` does not count the warning, so the exit code is the one the
+    ///   run would have had without it.
     ///
     /// ## Netlist form
     /// ```text
