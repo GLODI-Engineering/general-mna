@@ -105,9 +105,11 @@ impl MnaSystem {
         out: &mut NumericMnaSystem,
     ) -> Result<(), EvaluationError> {
         let environment = self.environment(values);
-        self.evaluate_sources_into(&environment, &mut out.b, &mut out.input_values, &mut out.u)?;
-        evaluate_matrix_into(&self.a, &environment, &mut out.a)?;
-        evaluate_matrix_into(&self.k, &environment, &mut out.k)?;
+        let explain = |error| self.explain(error, values);
+        self.evaluate_sources_into(&environment, &mut out.b, &mut out.input_values, &mut out.u)
+            .map_err(explain)?;
+        evaluate_matrix_into(&self.a, &environment, &mut out.a).map_err(explain)?;
+        evaluate_matrix_into(&self.k, &environment, &mut out.k).map_err(explain)?;
         self.write_names(out);
         Ok(())
     }
@@ -202,7 +204,9 @@ impl MnaSystem {
             view: _,
         } = cache;
         let environment = environment.refresh(self, values);
-        self.evaluate_sources_into(environment, &mut out.b, &mut out.input_values, &mut out.u)?;
+        let explain = |error| self.explain(error, values);
+        self.evaluate_sources_into(environment, &mut out.b, &mut out.input_values, &mut out.u)
+            .map_err(explain)?;
 
         let same_system = held.as_ref().is_some_and(|held| held.was_filled_from(self));
         match held {
@@ -212,8 +216,8 @@ impl MnaSystem {
                 *reuses += 1;
             }
             _ => {
-                evaluate_matrix_into(&self.a, environment, &mut out.a)?;
-                evaluate_matrix_into(&self.k, environment, &mut out.k)?;
+                evaluate_matrix_into(&self.a, environment, &mut out.a).map_err(explain)?;
+                evaluate_matrix_into(&self.k, environment, &mut out.k).map_err(explain)?;
                 if !same_system {
                     // Another system, or the first call: what to watch is this system's
                     // question, not the one the cache was built or last filled for (#118).
@@ -264,20 +268,22 @@ impl MnaSystem {
             view,
         } = cache;
         let environment = environment.refresh(self, values);
+        let explain = |error| self.explain(error, values);
         self.evaluate_sources_into(
             environment,
             &mut view.b,
             &mut view.input_values,
             &mut view.u,
-        )?;
+        )
+        .map_err(explain)?;
 
         let same_system = held.as_ref().is_some_and(|held| held.was_filled_from(self));
         let hit = matches!(held, Some(h) if same_system && h.answers(watched, environment));
         if hit {
             *reuses += 1;
         } else {
-            evaluate_matrix_into(&self.a, environment, &mut view.a)?;
-            evaluate_matrix_into(&self.k, environment, &mut view.k)?;
+            evaluate_matrix_into(&self.a, environment, &mut view.a).map_err(explain)?;
+            evaluate_matrix_into(&self.k, environment, &mut view.k).map_err(explain)?;
             if !same_system {
                 *watched = self.memoryless_symbols().into_iter().collect();
             }
@@ -339,7 +345,8 @@ impl MnaSystem {
         let mut b = Matrix::filled(0, 0, 0.0);
         let mut input_values = Vec::new();
         let mut u = Vec::new();
-        self.evaluate_sources_into(&environment, &mut b, &mut input_values, &mut u)?;
+        self.evaluate_sources_into(&environment, &mut b, &mut input_values, &mut u)
+            .map_err(|error| self.explain(error, values))?;
         Ok(u)
     }
 
@@ -374,6 +381,7 @@ impl MnaSystem {
         } = cache;
         let environment = environment.refresh(self, values);
         self.evaluate_sources_into(environment, &mut sources.b, &mut sources.input_values, u)
+            .map_err(|error| self.explain(error, values))
     }
 
     /// Writes this system's `unknowns` and `inputs` into `out` only where they differ, so a
@@ -422,6 +430,55 @@ impl MnaSystem {
             }
         }
         environment
+    }
+
+    /// `error`, re-pointed at the name the netlist author has to fix (#90).
+    ///
+    /// [`environment`](Self::environment) leaves out a `.param` whose default does not
+    /// evaluate, because a caller evaluating with a partial value map on purpose must not fail
+    /// over a default it never reads. So when something *does* read it, the evaluation fails
+    /// with `MissingSymbol` naming the parameter -- declared, and not the problem. This asks the
+    /// default why, and follows a chain of such parameters to the end.
+    ///
+    /// Only an error's path pays for it: the symbol table is rebuilt once, cold, from the same
+    /// `values`, so it is the table the failed evaluation ran against.
+    fn explain(&self, error: EvaluationError, values: &BTreeMap<String, f64>) -> EvaluationError {
+        let EvaluationError::MissingSymbol(name) = &error else {
+            return error;
+        };
+        let environment = self.environment(values);
+        self.why_unresolved(name, &environment, &mut BTreeSet::new())
+            .unwrap_or(error)
+    }
+
+    /// Why the `.param` called `name` is not in `environment`, or `None` when no default of
+    /// that name exists, when it evaluates after all, or when following the chain returned to
+    /// a parameter already visited.
+    fn why_unresolved(
+        &self,
+        name: &str,
+        environment: &BTreeMap<String, f64>,
+        visited: &mut BTreeSet<String>,
+    ) -> Option<EvaluationError> {
+        let key = normalize_symbol(name);
+        if environment.contains_key(&key) || !visited.insert(key.clone()) {
+            return None;
+        }
+        let (parameter, expression) = self
+            .parameter_defaults
+            .iter()
+            .find(|(declared, _)| normalize_symbol(declared) == key)?;
+        let cause = expression.evaluate(environment).err()?;
+        let cause = match &cause {
+            EvaluationError::MissingSymbol(inner) => self
+                .why_unresolved(inner, environment, visited)
+                .unwrap_or(cause),
+            _ => cause,
+        };
+        Some(EvaluationError::UnresolvedParameter {
+            parameter: parameter.clone(),
+            cause: Box::new(cause),
+        })
     }
 
     /// `B`, the input values, and the `u = B * input_values` they imply, written into the
@@ -617,7 +674,9 @@ impl MnaSystem {
             let InitialCondition::InductorCurrent { branch, value, .. } = condition else {
                 continue;
             };
-            x[*branch] = value.evaluate(&environment)?;
+            x[*branch] = value
+                .evaluate(&environment)
+                .map_err(|error| self.explain(error, values))?;
             assigned[*branch] = true;
         }
 

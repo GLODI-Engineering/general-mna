@@ -754,6 +754,20 @@ pub enum EvaluationError {
     DivisionByZero,
     /// A square root received a negative value.
     NegativeSquareRoot(f64),
+    /// A value read a `.param` whose own default could not be resolved, and `cause` says why
+    /// (#90).
+    ///
+    /// Without this the evaluation failed with [`MissingSymbol`](Self::MissingSymbol) naming
+    /// the **parameter**, which the netlist does declare, rather than what its default reads
+    /// and nothing declares. `cause` is itself an `UnresolvedParameter` when that default reads
+    /// another parameter that could not be resolved either, so the chain ends at the name the
+    /// author actually has to fix.
+    UnresolvedParameter {
+        /// The parameter as the netlist declared it.
+        parameter: String,
+        /// Why its default could not be evaluated.
+        cause: Box<EvaluationError>,
+    },
 }
 
 impl fmt::Display for EvaluationError {
@@ -763,6 +777,9 @@ impl fmt::Display for EvaluationError {
             Self::DivisionByZero => f.write_str("division by zero"),
             Self::NegativeSquareRoot(value) => {
                 write!(f, "cannot take the real square root of {value}")
+            }
+            Self::UnresolvedParameter { parameter, cause } => {
+                write!(f, "parameter '{parameter}' could not be resolved: {cause}")
             }
         }
     }
