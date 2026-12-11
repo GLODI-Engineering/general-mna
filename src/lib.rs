@@ -51,6 +51,8 @@ pub use symbolic::{
     faddeev_leverrier, SymbolicStateSpace, SymbolicTransferFunction, TransferFunctionError,
 };
 pub use system::{DeviceAnnotation, InitialCondition, MnaSystem, StringMnaSystem};
-pub use system_builder::{build_system, parse_and_flatten, System};
+pub use system_builder::{
+    build_system, parse_and_flatten, parse_and_flatten_typed, NetlistError, System,
+};
 pub use transient_source::{PwlPoints, TransientFunction};
 pub use wave_file::{ColumnRef, LoadOptions, TimeShift, WaveFileError, WaveTable};

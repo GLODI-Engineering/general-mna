@@ -56,6 +56,56 @@ enum Kind {
     Block(BlockInstance),
 }
 
+/// Why [`parse_and_flatten`] refused a netlist: the sentence, and the line it is about when
+/// there is one (general-simulator#194).
+///
+/// Before this the error was the formatted `String` `"line 7: <message>"`, and a consumer that
+/// wanted the `7` -- to put a marker in an editor's gutter, or to fill an L4 record's
+/// `where.netlist_line` -- had to scrape it back out of the sentence. [`Display`] still writes
+/// exactly that string, so a person reads what they read before.
+///
+/// `line` is 1-based, the first physical line of the statement that failed to parse. It is
+/// `None` for a failure of the hierarchy flattening (an unterminated `.subckt`, an unknown
+/// subcircuit), which is not reported against a line today.
+///
+/// [`Display`]: std::fmt::Display
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetlistError {
+    /// The 1-based line the failure is about, when it is about one.
+    pub line: Option<usize>,
+    /// The sentence, without the `line N: ` prefix [`Display`](std::fmt::Display) adds.
+    pub message: String,
+}
+
+impl std::fmt::Display for NetlistError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            Some(line) => write!(f, "line {line}: {}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
+impl std::error::Error for NetlistError {}
+
+/// The sentence, for a caller whose own error is a `String`: what [`parse_and_flatten`]
+/// returns, so `?` into such a function works.
+impl From<NetlistError> for String {
+    fn from(error: NetlistError) -> String {
+        error.to_string()
+    }
+}
+
+/// A failure with no line, for a caller that builds one from a sentence of its own.
+impl From<String> for NetlistError {
+    fn from(message: String) -> NetlistError {
+        NetlistError {
+            line: None,
+            message,
+        }
+    }
+}
+
 /// Parses `source` under `dialect` and flattens every `.subckt`/`X`-instance into one flat,
 /// dotted-path-named statement list (see `hierarchy::flatten`) — the shared first step behind
 /// [`build_system`] and behind any downstream consumer (e.g. `dae-runtime`) that needs to build
@@ -71,13 +121,38 @@ enum Kind {
 /// netlist with a leading `"<title>"` text line failed with `UnsupportedElement`, naming a
 /// device letter taken from the title's own first word, not from anything the netlist author
 /// wrote as a device.
+///
+/// The error is the sentence, `"line N: ..."` for a syntax error. [`parse_and_flatten_typed`]
+/// is the same function with the line as a number beside the sentence, for a consumer that
+/// reports it somewhere other than in prose.
 pub fn parse_and_flatten(source: &str, dialect: Dialect) -> Result<Vec<Statement>, String> {
+    parse_and_flatten_typed(source, dialect).map_err(String::from)
+}
+
+/// [`parse_and_flatten`], with the refusal as a [`NetlistError`] rather than its sentence
+/// (general-simulator#194).
+///
+/// A separate function rather than a change of `parse_and_flatten`'s error type, so that no
+/// caller of that one has to change in the same release as this crate: a consumer moves to
+/// this one when it wants the line.
+///
+/// # Errors
+///
+/// A [`NetlistError`] whose `line` is the statement's first line for a syntax error, and `None`
+/// for a hierarchy error. Its `Display` is exactly `parse_and_flatten`'s error.
+pub fn parse_and_flatten_typed(
+    source: &str,
+    dialect: Dialect,
+) -> Result<Vec<Statement>, NetlistError> {
     let processed = lexer::preprocess(source, dialect);
     let statements: Vec<Statement> = parser::parse(&processed, dialect)
         .into_iter()
         .collect::<Result<_, _>>()
-        .map_err(|e: parser::ParseError| format!("line {}: {}", e.span.start, e.message))?;
-    hierarchy::flatten(&statements)
+        .map_err(|e: parser::ParseError| NetlistError {
+            line: Some(e.span.start),
+            message: e.message,
+        })?;
+    hierarchy::flatten(&statements).map_err(NetlistError::from)
 }
 
 /// Parses `source` under `dialect` and builds the complete [`System`] — the one entry point a
