@@ -421,7 +421,7 @@ fn a_times_ten_probe_and_a_removed_offset() {
 #[test]
 fn the_time_column_can_be_named() {
     let options = LoadOptions {
-        time: ColumnRef::Name("time".into()),
+        time: Some(ColumnRef::Name("time".into())),
         ..LoadOptions::default()
     };
     let table = loaded_with("metadata-preamble-two-channels.csv", &options);
@@ -677,13 +677,83 @@ fn a_time_base_that_restarts_is_refused() {
     }
 }
 
-/// Amplitudes with no time column, which is a real export setting and not a waveform.
+/// Amplitudes with no time column, which is a real export setting and not a waveform -- until
+/// it is told there is no time column. The refusal names that remedy (#91).
 #[test]
 fn values_without_a_time_column() {
-    assert!(matches!(
-        refused("one-column.csv"),
-        WaveFileError::OneColumn { .. }
-    ));
+    let error = refused("one-column.csv");
+    assert!(
+        matches!(error, WaveFileError::OneColumn { .. }),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(message.contains("time=none"), "{message}");
+    assert!(message.contains("tstep="), "{message}");
+}
+
+/// The same file under `time=none` with a time base: the one column is the output, and the
+/// time is `start + step * row` (#91).
+#[test]
+fn values_without_a_time_column_load_under_a_given_time_base() {
+    let table = loaded_with(
+        "one-column.csv",
+        &LoadOptions {
+            time: None,
+            time_base: TimeBase::StartStep {
+                start: 0.0,
+                step: 1e-3,
+            },
+            ..LoadOptions::default()
+        },
+    );
+    assert_eq!(table.names, vec!["CH1".to_string()]);
+    assert_eq!(table.samples, 11);
+    assert_eq!(table.columns[0][0], (0.0, 3.0818778e-01));
+    assert_eq!(table.columns[0][1].1, 3.0671103e-01);
+    assert!(close(span(&table, 0).1, 10e-3), "{:?}", span(&table, 0));
+}
+
+/// `time=none` with no time base: refused by name rather than given one (#91).
+#[test]
+fn no_time_column_and_no_time_base_is_refused() {
+    let error = load(
+        &fixture("one-column.csv"),
+        &LoadOptions {
+            time: None,
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, WaveFileError::NoTimeBase { .. }),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("tstep="), "{error}");
+}
+
+/// Under `time=none` a file with several columns makes every one of them an output, the first
+/// included.
+#[test]
+fn no_time_column_makes_every_column_an_output() {
+    let table = load_str(
+        "a,b\n1,10\n2,20\n3,30\n",
+        Path::new("inline.csv"),
+        &LoadOptions {
+            time: None,
+            time_base: TimeBase::StartStep {
+                start: 0.0,
+                step: 0.5,
+            },
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(table.names, vec!["a".to_string(), "b".to_string()]);
+    assert_eq!(table.columns[0], vec![(0.0, 1.0), (0.5, 2.0), (1.0, 3.0)]);
+    assert_eq!(
+        table.columns[1],
+        vec![(0.0, 10.0), (0.5, 20.0), (1.0, 30.0)]
+    );
 }
 
 /// A setup file saved where a waveform was meant: keys and words, no numbers anywhere.

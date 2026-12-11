@@ -919,10 +919,13 @@ fn build_kind(stmt: &general_spice_core::ast::BlockInstance) -> Result<Kind, Str
                 }
             };
             let options = crate::wave_file::LoadOptions {
-                time: fields
-                    .get("time")
-                    .map(|raw| column_ref(raw))
-                    .unwrap_or(crate::wave_file::ColumnRef::Index(0)),
+                // `time=none`: the file has no time column, and `tstep=` gives the time base
+                // (#91).
+                time: match fields.get("time") {
+                    Some(raw) if raw.trim().eq_ignore_ascii_case("none") => None,
+                    Some(raw) => Some(column_ref(raw)),
+                    None => Some(crate::wave_file::ColumnRef::Index(0)),
+                },
                 time_base,
                 columns: fields
                     .get("cols")

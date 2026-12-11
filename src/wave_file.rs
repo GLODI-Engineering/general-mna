@@ -37,7 +37,11 @@
 //! 4. **A time base that is not in the data is given, never inferred.** A whole export family
 //!    writes a sample *index* in the first column and the real time base in the header, as a
 //!    `Start` and an `Increment`. Nothing in the data rows can recover it, so [`TimeBase`]
-//!    takes it: `tstart=`/`tstep=` synthesise the times and discard the index column.
+//!    takes it: `tstart=`/`tstep=` synthesise the times and discard the index column. A file
+//!    with **no** time column at all, an ADC log printed over a serial link, is the same case
+//!    with nothing to discard: `time=none` ([`LoadOptions::time`] `None`) makes every column a
+//!    value, and `tstep=` is then required, since without it nothing says when any sample was
+//!    taken ([`WaveFileError::NoTimeBase`], #91).
 //!
 //! # What is refused rather than guessed
 //!
@@ -66,7 +70,9 @@
 //! the field, naming the line and the column.
 //!
 //! Everything else that goes wrong — a ragged row, a non-numeric field, a time column that goes
-//! backwards, a file with one column — names the file, the line and the problem.
+//! backwards, a file with one column — names the file, the line and the problem. A one-column
+//! file's refusal also names `time=none` with `tstep=`, the way it loads if that column is the
+//! values.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -137,7 +143,13 @@ pub enum TimeBase {
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadOptions {
     /// Which column holds time. Defaults to the first.
-    pub time: ColumnRef,
+    ///
+    /// `None` says the file has **no** time column (#91): every column is a value, and the time
+    /// base comes entirely from [`TimeBase::StartStep`]. For a file of pure amplitudes, which is
+    /// what an ADC log printed over a serial link looks like. Without a `StartStep` there is no
+    /// time base at all, and the load is refused with [`WaveFileError::NoTimeBase`] rather than
+    /// given an invented one.
+    pub time: Option<ColumnRef>,
     /// Where the sample times come from — see [`TimeBase`].
     pub time_base: TimeBase,
     /// Which columns become outputs, in order. `None` means every column but the time column.
@@ -159,7 +171,7 @@ pub struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> Self {
         LoadOptions {
-            time: ColumnRef::Index(0),
+            time: Some(ColumnRef::Index(0)),
             time_base: TimeBase::Column,
             columns: None,
             names: None,
@@ -260,6 +272,13 @@ pub enum WaveFileError {
     },
     /// Fewer than two columns, so there is a time column and nothing to read.
     OneColumn {
+        /// The file.
+        path: PathBuf,
+    },
+    /// [`LoadOptions::time`] is `None`, so the file has no time column, and no
+    /// [`TimeBase::StartStep`] was given to stand in for one (#91). Nothing says when any
+    /// sample was taken, and a time base made up here would be a guess.
+    NoTimeBase {
         /// The file.
         path: PathBuf,
     },
@@ -390,7 +409,16 @@ impl fmt::Display for WaveFileError {
             WaveFileError::OneColumn { path } => write!(
                 f,
                 "'{}' has one column: a waveform needs a time column and at least one value \
-                 column",
+                 column -- if that column is the values and the file has no time at all, give \
+                 time=none with tstep= (the seconds between samples) and, if the first sample \
+                 is not at 0, tstart=",
+                path.display()
+            ),
+            WaveFileError::NoTimeBase { path } => write!(
+                f,
+                "'{}': time=none says the file has no time column, so its time base has to be \
+                 given -- add tstep= (the seconds between samples) and, if the first sample is \
+                 not at 0, tstart=",
                 path.display()
             ),
             WaveFileError::NoSuchColumn {
@@ -526,8 +554,14 @@ pub fn load_str(
             })?,
     };
 
+    if options.time.is_none() && matches!(options.time_base, TimeBase::Column) {
+        return Err(WaveFileError::NoTimeBase {
+            path: path.to_path_buf(),
+        });
+    }
+
     let width = split(lines[first_data].1, delimiter).count();
-    if width < 2 {
+    if width < 2 && options.time.is_some() {
         return Err(WaveFileError::OneColumn {
             path: path.to_path_buf(),
         });
@@ -543,13 +577,19 @@ pub fn load_str(
         .map(|fields| fields.iter().map(|field| sanitise(field)).collect())
         .unwrap_or_default();
 
-    let time_index = resolve_column(&options.time, &header, width, path)?;
+    let time_index = options
+        .time
+        .as_ref()
+        .map(|column| resolve_column(column, &header, width, path))
+        .transpose()?;
     let value_indices: Vec<usize> = match &options.columns {
         Some(requested) => requested
             .iter()
             .map(|column| resolve_column(column, &header, width, path))
             .collect::<Result<_, _>>()?,
-        None => (0..width).filter(|index| *index != time_index).collect(),
+        None => (0..width)
+            .filter(|index| Some(*index) != time_index)
+            .collect(),
     };
 
     let names: Vec<String> = match &options.names {
@@ -614,9 +654,11 @@ pub fn load_str(
         // being discarded, and what it holds changes nothing. The monotonicity check below
         // still applies to the synthesised values, and cannot fire on them -- `step` was
         // refused above unless it is finite and strictly positive.
-        let time = match options.time_base {
-            TimeBase::Column => number_at(&fields, time_index, *number, path)?,
-            TimeBase::StartStep { start, step } => start + step * times.len() as f64,
+        let time = match (options.time_base, time_index) {
+            (TimeBase::Column, Some(time_index)) => number_at(&fields, time_index, *number, path)?,
+            // Refused before the first row: `time=none` needs a `StartStep`.
+            (TimeBase::Column, None) => unreachable!("NoTimeBase is returned above"),
+            (TimeBase::StartStep { start, step }, _) => start + step * times.len() as f64,
         };
         if let Some(previous) = times.last() {
             if time < *previous {
@@ -1105,7 +1147,7 @@ TIME,CH1,CH2
             "CH1,CH2,TIME\n1,2,0\n3,4,1\n",
             &here(),
             &LoadOptions {
-                time: ColumnRef::Name("TIME".to_string()),
+                time: Some(ColumnRef::Name("TIME".to_string())),
                 ..Default::default()
             },
         )
