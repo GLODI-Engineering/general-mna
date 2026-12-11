@@ -3,9 +3,9 @@
 //!
 //! # What this is, and what it is not yet
 //!
-//! A representation and an assembly into it. No caller is switched to it here: the switch, the
-//! crossover order below which the dense path stays, and the bit-identity guard on the pinned
-//! reduction are #102's. The symbolic half stays dense permanently -- `Matrix<Expression>` is a
+//! A representation and an assembly into it. [`factor_step`](crate::factor_step) is the door
+//! from it to a factor: dense below [`SPARSE_CROSSOVER_ORDER`](crate::SPARSE_CROSSOVER_ORDER),
+//! sparse from it (#102). The symbolic half stays dense permanently -- `Matrix<Expression>` is a
 //! study tool, and only the numeric path is optimised.
 //!
 //! # The pattern is the union of `A`'s and `K`'s stamps, built once per system
@@ -135,6 +135,32 @@ impl SparseMatrix {
             "one value per slot of the pattern"
         );
         SparseMatrix { pattern, values }
+    }
+
+    /// The step matrix $A + K/\Delta t$ a transient step factors, slot by slot.
+    ///
+    /// Each value is `a + k / dt`, the same expression in the same order as the dense step
+    /// matrix, so [`to_dense`](Self::to_dense) of the result is that matrix bit for bit.
+    ///
+    /// # Panics
+    ///
+    /// When `a` and `k` are not on one pattern, as [`MnaSystem::evaluate_sparse_into`] leaves
+    /// them.
+    pub fn step(a: &SparseMatrix, k: &SparseMatrix, dt: f64) -> SparseMatrix {
+        assert!(
+            Arc::ptr_eq(&a.pattern, &k.pattern),
+            "A and K must share one pattern"
+        );
+        let values = a
+            .values
+            .iter()
+            .zip(&k.values)
+            .map(|(a, k)| a + k / dt)
+            .collect();
+        SparseMatrix {
+            pattern: Arc::clone(&a.pattern),
+            values,
+        }
     }
 
     /// The pattern, shared with every matrix assembled against the same system.
