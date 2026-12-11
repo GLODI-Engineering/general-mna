@@ -161,8 +161,10 @@ impl MnaSystem {
     /// - **The symbol table** -- the caller's values canonically keyed, plus every resolved
     ///   `.param` default -- is rebuilt only when the caller's values differ from the previous
     ///   call's, or this is not the system, unedited, that it was built for.
-    /// - **`B`, `input_values` and `u`** are evaluated into `out`'s buffers in place. `B` is
-    ///   still evaluated every step (#93); this changes where it is written, not whether.
+    /// - **`B`** is held by the cache like `A` and `K`, validated against the symbols it reads,
+    ///   and copied into `out.b` (#93). It is evaluated again only when one of those symbols
+    ///   moves, or the system is a different one.
+    /// - **`input_values` and `u`** are evaluated into `out`'s buffers in place.
     ///
     /// A test in `tests/evaluate_into_allocations.rs` counts the allocations of such a step
     /// with a counting global allocator and asserts there are none.
@@ -200,12 +202,14 @@ impl MnaSystem {
             reuses,
             rebuilds,
             environment,
-            sources: _,
+            sources,
             view: _,
         } = cache;
         let environment = environment.refresh(self, values);
         let explain = |error| self.explain(error, values);
-        self.evaluate_sources_into(environment, &mut out.b, &mut out.input_values, &mut out.u)
+        sources.refresh_b(self, environment).map_err(explain)?;
+        copy_matrix(&sources.b, &mut out.b);
+        self.inputs_into(environment, &out.b, &mut out.input_values, &mut out.u)
             .map_err(explain)?;
 
         let same_system = held.as_ref().is_some_and(|held| held.was_filled_from(self));
@@ -264,18 +268,15 @@ impl MnaSystem {
             reuses,
             rebuilds,
             environment,
-            sources: _,
+            sources,
             view,
         } = cache;
         let environment = environment.refresh(self, values);
         let explain = |error| self.explain(error, values);
-        self.evaluate_sources_into(
-            environment,
-            &mut view.b,
-            &mut view.input_values,
-            &mut view.u,
-        )
-        .map_err(explain)?;
+        sources.refresh_b(self, environment).map_err(explain)?;
+        let b = &sources.b;
+        self.inputs_into(environment, b, &mut view.input_values, &mut view.u)
+            .map_err(explain)?;
 
         let same_system = held.as_ref().is_some_and(|held| held.was_filled_from(self));
         let hit = matches!(held, Some(h) if same_system && h.answers(watched, environment));
@@ -294,7 +295,7 @@ impl MnaSystem {
         Ok(NumericView {
             a: &held.a,
             k: &held.k,
-            b: &view.b,
+            b,
             unknowns: &self.unknowns,
             inputs: &self.inputs,
             input_values: &view.input_values,
@@ -307,8 +308,21 @@ impl MnaSystem {
     /// A symbol appearing in `A` may be a parameter name, whose default expression reads further
     /// symbols; those count too, because changing one of them changes `A`.
     pub fn memoryless_symbols(&self) -> BTreeSet<String> {
+        self.symbols_read_by(&[&self.a, &self.k])
+    }
+
+    /// The symbols `B` reads, transitively through `parameter_defaults`: what the cache's held
+    /// `B` is validated against (#93). Watched apart from `A` and `K`'s, so that a symbol only
+    /// one side reads cannot invalidate the other.
+    fn source_symbols(&self) -> BTreeSet<String> {
+        self.symbols_read_by(&[&self.b])
+    }
+
+    /// The symbols `matrices` read, and everything the `.param` defaults they name read in
+    /// turn.
+    fn symbols_read_by(&self, matrices: &[&Matrix<crate::Expression>]) -> BTreeSet<String> {
         let mut pending: Vec<String> = Vec::new();
-        for matrix in [&self.a, &self.k] {
+        for matrix in matrices {
             for expression in matrix.iter() {
                 pending.extend(expression.symbols());
             }
@@ -412,7 +426,8 @@ impl MnaSystem {
             ..
         } = cache;
         let environment = environment.refresh(self, values);
-        self.evaluate_sources_into(environment, &mut sources.b, &mut sources.input_values, u)
+        sources.refresh_b(self, environment)?;
+        self.inputs_into(environment, &sources.b, &mut sources.input_values, u)
             .map_err(|error| self.explain(error, values))
     }
 
@@ -528,6 +543,19 @@ impl MnaSystem {
         u: &mut Vec<f64>,
     ) -> Result<(), EvaluationError> {
         evaluate_matrix_into(&self.b, environment, b)?;
+        self.inputs_into(environment, b, input_values, u)
+    }
+
+    /// The input values, and `u = B * input_values` from an already evaluated `b`: the half of
+    /// [`evaluate_sources_into`](Self::evaluate_sources_into) that moves every step, which the
+    /// cached paths run against a held `B` (#93).
+    fn inputs_into(
+        &self,
+        environment: &BTreeMap<String, f64>,
+        b: &Matrix<f64>,
+        input_values: &mut Vec<f64>,
+        u: &mut Vec<f64>,
+    ) -> Result<(), EvaluationError> {
         input_values.clear();
         for expression in &self.input_values {
             input_values.push(expression.evaluate(environment)?);
@@ -1007,9 +1035,10 @@ pub struct EvaluationCache {
     rebuilds: usize,
     /// The symbol table the last call built, and what it was built from (#94).
     environment: EnvironmentMemo,
-    /// Buffers [`MnaSystem::evaluate_u_cached_into`] computes `u` from and does not return.
+    /// The held `B` every cached call computes `u` from (#93), and the input values
+    /// [`MnaSystem::evaluate_u_cached_into`] computes `u` from and does not return.
     sources: SourceScratch,
-    /// Where [`MnaSystem::evaluate_cached_view`] evaluates `B`, `input_values`, `u`, and a
+    /// Where [`MnaSystem::evaluate_cached_view`] evaluates `input_values`, `u`, and a
     /// missed `A` and `K`, so that the view it returns can borrow them (#117).
     view: ViewScratch,
 }
@@ -1055,7 +1084,6 @@ impl From<NumericView<'_>> for NumericMnaSystem {
 struct ViewScratch {
     a: Matrix<f64>,
     k: Matrix<f64>,
-    b: Matrix<f64>,
     input_values: Vec<f64>,
     u: Vec<f64>,
 }
@@ -1065,7 +1093,6 @@ impl Default for ViewScratch {
         Self {
             a: Matrix::filled(0, 0, 0.0),
             k: Matrix::filled(0, 0, 0.0),
-            b: Matrix::filled(0, 0, 0.0),
             input_values: Vec::new(),
             u: Vec::new(),
         }
@@ -1127,6 +1154,15 @@ impl EvaluationCache {
     /// One is the floor: the first call has nothing to reuse.
     pub fn rebuilds(&self) -> usize {
         self.rebuilds
+    }
+
+    /// How many cached calls evaluated `B`, of every call that used this cache (#93).
+    ///
+    /// One is the floor. `B` is validated apart from `A` and `K`, against the symbols it reads
+    /// and nothing else, so a run whose component values move every step can still evaluate `B`
+    /// once.
+    pub fn source_rebuilds(&self) -> usize {
+        self.sources.b_rebuilds
     }
 
     /// Whether anything is held yet. For tests, which is how the reuse is observed at all.
@@ -1298,12 +1334,62 @@ fn overwrite_value_map(held: &mut BTreeMap<String, f64>, values: &BTreeMap<Strin
     }
 }
 
-/// Where [`MnaSystem::evaluate_u_cached_into`] puts the `B` and input values it computes `u`
-/// from, so that they are allocated once rather than per call.
+/// The evaluated `B` every cached call computes `u` from, held across calls (#93), and the
+/// input values, allocated once rather than per call.
+///
+/// `B` is validated exactly as `A` and `K` are ([`Held`]): against the identity and edit count
+/// of the system it was evaluated from, and against the values of the symbols `B` reads,
+/// transitively through the `.param` defaults. Those symbols are watched apart from `A` and
+/// `K`'s, so a time-varying symbol only one side reads does not invalidate the other. On a
+/// switched-converter deck `B` reads no symbol at all: its entries are the `+1`/`-1` stamps of
+/// each source's incidence, so after the first call it is never evaluated again.
 #[derive(Debug, Clone)]
 struct SourceScratch {
     b: Matrix<f64>,
     input_values: Vec<f64>,
+    /// The symbols `B` reads, for the system in `b_from`.
+    b_watched: Vec<String>,
+    /// `b_watched`'s values when `b` was evaluated.
+    b_snapshot: Vec<Option<f64>>,
+    /// The identity and edit count of the system `b` was evaluated from; `None` before the
+    /// first call, and after a failed evaluation left `b` half written.
+    b_from: Option<(u64, u64)>,
+    b_rebuilds: usize,
+}
+
+impl SourceScratch {
+    /// `system`'s `B` under `environment`: the held one when it was evaluated from this system,
+    /// unedited since, and every symbol `B` reads still has its value; evaluated afresh, into
+    /// the same buffer, otherwise.
+    fn refresh_b(
+        &mut self,
+        system: &MnaSystem,
+        environment: &BTreeMap<String, f64>,
+    ) -> Result<(), EvaluationError> {
+        let identity = system.identity();
+        if self.b_from != Some(identity) {
+            self.b_watched = system.source_symbols().into_iter().collect();
+            self.b_from = None;
+        } else if self
+            .b_watched
+            .iter()
+            .zip(&self.b_snapshot)
+            .all(|(symbol, previous)| resolve_symbol(environment, symbol) == *previous)
+        {
+            return Ok(());
+        }
+        self.b_from = None;
+        self.b_rebuilds += 1;
+        evaluate_matrix_into(&system.b, environment, &mut self.b)?;
+        self.b_snapshot.clear();
+        self.b_snapshot.extend(
+            self.b_watched
+                .iter()
+                .map(|symbol| resolve_symbol(environment, symbol)),
+        );
+        self.b_from = Some(identity);
+        Ok(())
+    }
 }
 
 impl Default for SourceScratch {
@@ -1311,6 +1397,10 @@ impl Default for SourceScratch {
         Self {
             b: Matrix::filled(0, 0, 0.0),
             input_values: Vec::new(),
+            b_watched: Vec::new(),
+            b_snapshot: Vec::new(),
+            b_from: None,
+            b_rebuilds: 0,
         }
     }
 }
@@ -1337,8 +1427,10 @@ fn copy_matrix(source: &Matrix<f64>, target: &mut Matrix<f64>) {
 /// Not `A` and `K`: [`EvaluationCache`] already answers 99.6% of a transient run's steps for
 /// those without evaluating anything at all, and the cold steps that remain measured **0.058% of
 /// a run** before this change — an order of magnitude under the 0.4% at which this crate's
-/// linear algebra was closed as an optimisation target. `B` is the one of the three that is
-/// evaluated on *every* step, by `evaluate_sources_into`, and it is where this pays.
+/// linear algebra was closed as an optimisation target. `B` was the one of the three that was
+/// evaluated on *every* step, by `evaluate_sources_into`, and it is where this paid. Since #93
+/// the cached paths hold `B` too, so the table below is what an uncached evaluation of `B`
+/// costs, and what a cached run paid per step before #93.
 ///
 /// Measured in `general-simulator`, `benches/three_leg_bridge.cir`, order 12, fixed 50 ns steps,
 /// 10 ms (200 000 steps), `B` evaluated 200 000 times:
@@ -2335,13 +2427,13 @@ mod no_cell_holding_zero_is_evaluated {
             "a cold step evaluated something other than the stamped cells of A, K and B"
         );
 
-        // And on a step the cache answers, only `B` is walked at all: `A` and `K` come back
-        // whole, so the count is `B`'s stamped cells and nothing else.
+        // And on a step the cache answers, nothing is walked at all: `A` and `K` come back
+        // whole, and since #93 so does `B`.
         system.evaluate_cached(&supplied, &mut cache).unwrap();
         assert_eq!(
             evaluated_cells::take(),
-            b,
-            "a cached step evaluated more than B's own stamped cells"
+            0,
+            "a cached step evaluated a matrix cell"
         );
         assert_eq!((cache.rebuilds(), cache.reuses()), (1, 1));
     }
@@ -2944,5 +3036,144 @@ mod the_into_forms_agree_with_evaluate_bit_for_bit {
                 .unwrap();
         }
         assert_eq!((cache.rebuilds(), cache.reuses()), (1, 2));
+    }
+}
+
+#[cfg(test)]
+mod the_cache_holds_b {
+    //! #93: `B` is held by the cache and validated against the symbols it reads. These pin both
+    //! halves: a step that moves nothing `B` reads evaluates no cell of it, and a step that
+    //! does is served the new `B`, never the held one.
+    use super::*;
+    use crate::{parse_and_flatten, Expression, MnaBuilder};
+    use general_spice_core::Dialect;
+
+    fn system(source: &str) -> MnaSystem {
+        let statements = parse_and_flatten(source, Dialect::Ngspice).unwrap();
+        MnaBuilder::new(Dialect::Ngspice)
+            .build_statements(&statements)
+            .unwrap()
+    }
+
+    fn values(pairs: &[(&str, f64)]) -> BTreeMap<String, f64> {
+        pairs
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), *value))
+            .collect()
+    }
+
+    /// Every cached path's answer, each against a fresh uncached [`MnaSystem::evaluate`], bit
+    /// for bit.
+    fn assert_every_path_agrees(
+        system: &MnaSystem,
+        values: &BTreeMap<String, f64>,
+        cache: &mut EvaluationCache,
+    ) {
+        let expected = system.evaluate(values).unwrap();
+        let bits = |m: &Matrix<f64>| m.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+        let vbits = |v: &[f64]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+
+        let cached = system.evaluate_cached(values, cache).unwrap();
+        assert_eq!(bits(&cached.b), bits(&expected.b), "evaluate_cached's B");
+        assert_eq!(vbits(&cached.u), vbits(&expected.u), "evaluate_cached's u");
+
+        let view = system.evaluate_cached_view(values, cache).unwrap();
+        assert_eq!(bits(view.b), bits(&expected.b), "evaluate_cached_view's B");
+        assert_eq!(
+            vbits(view.u),
+            vbits(&expected.u),
+            "evaluate_cached_view's u"
+        );
+
+        let mut u = Vec::new();
+        system
+            .evaluate_u_cached_into(values, cache, &mut u)
+            .unwrap();
+        assert_eq!(vbits(&u), vbits(&expected.u), "evaluate_u_cached_into's u");
+    }
+
+    /// The case #93 is for: a source's value moves every step, `B` reads nothing, and after
+    /// the first call no cell of `B` -- nor of `A` or `K` -- is evaluated again.
+    #[test]
+    fn a_moving_source_evaluates_no_cell() {
+        let system = system("V1 in 0 12\nR1 in out 100\nR2 out 0 2k\nC1 out 0 1u");
+        let mut cache = EvaluationCache::default();
+        let mut u = Vec::new();
+        system
+            .evaluate_u_cached_into(&values(&[("V1", 12.0)]), &mut cache, &mut u)
+            .unwrap();
+        assert_eq!(cache.source_rebuilds(), 1);
+
+        for step in 0..50 {
+            let values = values(&[("V1", 12.0 + f64::from(step))]);
+            evaluated_cells::take();
+            system
+                .evaluate_u_cached_into(&values, &mut cache, &mut u)
+                .unwrap();
+            assert_eq!(
+                evaluated_cells::take(),
+                0,
+                "a cell evaluated at step {step}"
+            );
+            assert_eq!(u, system.evaluate(&values).unwrap().u, "step {step}");
+        }
+        assert_eq!(cache.source_rebuilds(), 1);
+    }
+
+    /// A component value `A` reads moving is a rebuild of `A` and not of `B`: the two are
+    /// watched apart.
+    #[test]
+    fn a_moving_resistance_does_not_evaluate_b() {
+        let system = system(".param RLOAD=2k\nV1 in 0 12\nR1 in out 100\nR2 out 0 rload");
+        let mut cache = EvaluationCache::default();
+        for rload in [2e3, 47.0, 1e3, 5.0] {
+            assert_every_path_agrees(&system, &values(&[("rload", rload)]), &mut cache);
+        }
+        assert_eq!(cache.source_rebuilds(), 1);
+        assert!(cache.rebuilds() >= 4, "{}", cache.rebuilds());
+    }
+
+    /// A `B` that reads a symbol -- not something the builder stamps, but `b_mut` allows it --
+    /// is evaluated again when that symbol moves, through a `.param` default too, and the
+    /// answer is the new one.
+    #[test]
+    fn a_b_that_reads_a_symbol_follows_it() {
+        let mut system = system(".param GAIN={2*k}\nV1 in 0 1\nR1 in 0 1k");
+        let row = system.b().rows() - 1;
+        system.b_mut()[(row, 0)] = Expression::symbol("gain");
+        let mut cache = EvaluationCache::default();
+        for k in [1.0, 1.0, 3.0, 3.0, -0.5] {
+            assert_every_path_agrees(&system, &values(&[("k", k)]), &mut cache);
+        }
+        assert_eq!(cache.source_rebuilds(), 3, "one per distinct value of k");
+    }
+
+    /// Editing `B` in place is a different system to the cache: the next call evaluates it.
+    #[test]
+    fn an_edited_b_is_evaluated_again() {
+        let mut system = system("V1 in 0 12\nR1 in 0 1k");
+        let mut cache = EvaluationCache::default();
+        let values = values(&[]);
+        assert_every_path_agrees(&system, &values, &mut cache);
+        let row = system.b().rows() - 1;
+        system.b_mut()[(row, 0)] = Expression::Constant(2.0);
+        assert_every_path_agrees(&system, &values, &mut cache);
+        assert_eq!(system.evaluate(&values).unwrap().u[row], 24.0);
+        assert_eq!(cache.source_rebuilds(), 2);
+    }
+
+    /// A `B` whose evaluation failed is not held: once the symbol is given, the answer is
+    /// evaluated, not a half-written buffer served.
+    #[test]
+    fn a_failed_evaluation_holds_nothing() {
+        let mut system = system("V1 in 0 12\nR1 in 0 1k");
+        let row = system.b().rows() - 1;
+        system.b_mut()[(row, 0)] = Expression::symbol("undefined_gain");
+        let mut cache = EvaluationCache::default();
+        let mut u = Vec::new();
+        assert!(system
+            .evaluate_u_cached_into(&values(&[]), &mut cache, &mut u)
+            .is_err());
+        assert_every_path_agrees(&system, &values(&[("undefined_gain", 0.25)]), &mut cache);
     }
 }
