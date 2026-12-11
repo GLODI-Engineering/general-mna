@@ -53,6 +53,14 @@
 //! general-mna#67). Either one that depends on nothing instance-specific passes through as it
 //! always has.
 //!
+//! **A `V`/`I` value naming something in its own body**: a block-driven source is two cards,
+//! `Vs a b Vs_u` and `Vs_u kind=sig2phys ...`, joined by nothing but the converter's name in the
+//! source's value. Flattening renames the block, so a value token that is a bare symbol naming an
+//! element or block declared in the same body is renamed with it ([`scoped_source_symbol`];
+//! general-mna#147) — the move the `F`/`H` control name already made. Nothing declared outside
+//! the body moves: a `.param` (global, wherever it is written), a bare port name, a number, a
+//! keyword or a transient function keeps the spelling it was written with.
+//!
 //! **`.IC` inside a body**: a `.IC V(<node>)=` / `V(<n1>,<n2>)=` / `I(<element>)=` written inside
 //! a `.subckt` names that body's own nodes and elements, so each target goes through the very
 //! same resolution ([`mangle_ic_target`]) before the builder's unknown-name check sees it.
@@ -166,6 +174,13 @@ fn expand_body(
 
     let substitute = |text: &str| -> String { substitute_params(text, params) };
 
+    // Every name this body itself declares and flattening renames: its plain elements and its
+    // blocks, including a multi-output block's extra `outputs=` names. A `V`/`I` value naming
+    // one of these is a reference into this body and moves with it (general-mna#147). What is
+    // deliberately *not* here: a `.param` (global once flat, so never renamed), a nested `X`
+    // instance (its own name is never a value), and anything declared outside the body.
+    let local_names = local_names(body, prefix, &resolve);
+
     let mut out = Vec::new();
     for stmt in body {
         match stmt {
@@ -201,6 +216,21 @@ fn expand_body(
                         if matches!(ei.device_letter, 'F' | 'H') {
                             if let Some(control) = mangled.raw_params.first_mut() {
                                 *control = format!("{prefix}{control}");
+                            }
+                        }
+                        // A `V`/`I` card's value may be a bare symbol naming a block in the
+                        // same body -- `Vs a b Vs_u` beside `Vs_u kind=sig2phys ...` -- and that
+                        // block was just renamed `X1.Vs_u`. The same move the `F`/`H` arm makes
+                        // above. Only a name this body declares moves, and it moves exactly as
+                        // that block's own name did (the prefix, or the caller's binding when
+                        // the block is itself a signal-out port). Anything else -- a global
+                        // `.param`, a bare port, a number, a keyword, a transient function --
+                        // is left exactly as written, as it always was (general-mna#147).
+                        if matches!(ei.device_letter, 'V' | 'I') {
+                            for value in &mut mangled.raw_params {
+                                if let Some(moved) = scoped_source_symbol(value, &local_names) {
+                                    *value = moved.clone();
+                                }
                             }
                         }
                         out.push(Statement::ElementInstance(mangled));
@@ -296,6 +326,74 @@ fn expand_body(
         }
     }
     Ok(out)
+}
+
+/// The names one body declares that flattening renames, each mapped to the exact name
+/// flattening gives it: every plain element (not an `X` call, whose own name is never a value)
+/// gets the prefix, as its card does; every block gets `resolve`, as [`mangle_block`] gives it
+/// (the caller's binding when the block is a signal-out port); a multi-output block's extra
+/// `outputs=` names get the prefix, as `mangle_block` gives them. Only the body's own top level:
+/// a nested instance's names belong to that instance and are scoped when it is expanded.
+fn local_names<'a>(
+    body: &'a [Statement],
+    prefix: &str,
+    resolve: &impl Fn(&str) -> String,
+) -> HashMap<&'a str, String> {
+    let mut names = HashMap::new();
+    for stmt in body {
+        match stmt {
+            Statement::ElementInstance(ei) if ei.subckt_name.is_none() => {
+                names.insert(ei.name.as_str(), format!("{prefix}{}", ei.name));
+            }
+            Statement::BlockInstance(bi) => {
+                names.insert(bi.name.as_str(), resolve(&bi.name));
+                for (key, value) in &bi.fields {
+                    if key == "outputs" {
+                        for output in value.split(',') {
+                            names.insert(output, format!("{prefix}{output}"));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// The flattened spelling of one `V`/`I` value token, when that token is a bare symbol naming
+/// something its own body declares; `None` leaves the token as written.
+///
+/// A token qualifies only when it *is* an identifier (`[A-Za-z_][A-Za-z0-9_]*`, so not a
+/// number, not a `key=value` field, not `SIN(...)`, not a `{...}` expression) and is one of
+/// `local_names`. That is the whole scoping rule, and each exclusion is a case that resolves
+/// outside the body and must keep doing so:
+///
+/// - a global `.param` (including one written inside a body, which is global once flat) is not
+///   a local name, so `V1 a b VDC` still reads the top-level `VDC`;
+/// - a bare port name is not a local name either, so it stays as written, as it always has;
+/// - a keyword (`DC`, `AC`) is only renamed if the body itself declares an element or block of
+///   that name, the one case where the body's own declaration is the reading SPICE would take.
+///
+/// The source's own name is a local name, so `Vs a b Vs` becomes `X1.Vs a b X1.Vs`: the
+/// self-reference that marks a caller-driven source still names its own source after
+/// flattening, rather than a free symbol `Vs` nothing supplies.
+///
+/// The renamed token is taken from `local_names`, which records the name the referenced card
+/// itself was given, so the two cannot disagree.
+fn scoped_source_symbol<'a>(
+    token: &str,
+    local_names: &'a HashMap<&str, String>,
+) -> Option<&'a String> {
+    let mut chars = token.chars();
+    let leads = chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
+    let identifier = leads && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !identifier {
+        return None;
+    }
+    local_names.get(token)
 }
 
 /// Where a refused body-level statement was written, for a message a reader can act on:

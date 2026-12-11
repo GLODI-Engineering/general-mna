@@ -88,8 +88,13 @@ modified or imported by this repository, and nothing here carries its name.
   as freely as electrical nodes — an internal block's `in=` field bound to an external caller's
   signal, or an internal block whose own name *is* the declared port becoming externally
   addressable under the caller's binding, both fall out of the same node/name substitution with
-  no extra machinery. `parse_and_flatten` is the one entry point that runs this before either
-  builder.
+  no extra machinery. A block-driven `V`/`I` source inside a body (`Vs a b Vs_u` beside
+  `Vs_u kind=sig2phys ...`) reads its converter by the converter's flattened name, while a
+  value naming a global `.param` is left as written
+  (`tests/subckt_signal_sources.rs`).
+  <!-- anchored: src/hierarchy.rs :: fn scoped_source_symbol -->
+  `parse_and_flatten` is the one entry point that runs
+  this before either builder.
 
 Full nonlinear semiconductor device physics, behavioral sources, and symbolic (as opposed to
 numeric) Schur-complement reduction are intentionally future work. The builder reports devices
