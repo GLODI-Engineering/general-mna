@@ -27,7 +27,7 @@ env:
 # anything is built. All three sibling repositories are public, so the default GITHUB_TOKEN
 # can read them; no extra secret is needed.
 #
-# The fmt step is the exception and needs none of them -- see its own comment below.
+# The gate-guard and shared-files jobs are the exceptions: they build nothing and need none of them.
 
 jobs:
   # `cargo fmt --all` walks this crate's path dependencies into the sibling repositories and,
@@ -47,96 +47,14 @@ jobs:
       - name: scripts/gate-guard-test.sh
         run: bash scripts/gate-guard-test.sh
 
-  rust:
-    name: Rust (fmt, clippy, test -- default features)
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: general-mna
-    steps:
-      - name: Check out general-mna
-        uses: actions/checkout@v4
-        with:
-          path: general-mna
-
-      - name: Check out sibling general-simulator (continuous-blocks, pwl-devices)
-        uses: actions/checkout@v4
-        with:
-          repository: GLODI-Engineering/general-simulator
-          path: general-simulator
-
-      - name: Check out sibling spice-lsp (general-spice-core)
-        uses: actions/checkout@v4
-        with:
-          repository: GLODI-Engineering/spice-lsp
-          path: spice-lsp
-
-      - name: Check out sibling gs-waveform-measurements (general-simulator workspace member dependency)
-        uses: actions/checkout@v4
-        with:
-          repository: GLODI-Engineering/gs-waveform-measurements
-          path: gs-waveform-measurements
-
-      # A change that moves a version across a repository boundary cannot be green in
-      # either repository until it is green in both: this branch asks for a sibling
-      # version that exists only on the sibling's own branch -- this crate takes
-      # continuous-blocks and pwl-devices from general-simulator's workspace, so a
-      # version bump there has to be visible here. So when a sibling carries a branch of
-      # this one's name, test against that branch rather than its default branch;
-      # otherwise the two repositories deadlock and neither side can go first.
-      - name: Prefer sibling branches of the same name, when they exist
-        shell: bash
-        working-directory: ${{ github.workspace }}
-        run: |
-          ref="${{ github.head_ref || github.ref_name }}"
-          for d in general-simulator spice-lsp gs-waveform-measurements; do
-            if git -C "$d" ls-remote --exit-code --heads origin "$ref" >/dev/null 2>&1; then
-              git -C "$d" fetch -q --depth 1 origin "$ref"
-              git -C "$d" checkout -q FETCH_HEAD
-              echo "$d: testing against branch $ref"
-            else
-              echo "$d: no branch $ref, using its default branch"
-            fi
-          done
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: general-mna
-
-      # Scope: exactly this repository's crates -- the single package `general-mna`. Not
-      # `--all`, which walks this crate's path dependencies into `../general-simulator`'s
-      # and `../spice-lsp`'s own workspaces and checks ~100 files across three other
-      # repositories, most of them crates this one does not depend on (#98). Those crates
-      # are formatted and checked by their own repositories' CI; this step must fail only
-      # for `general-mna`'s own code. `-p general-mna` also needs no sibling checkout at
-      # all, because it resolves with `cargo metadata --no-deps`.
-      - name: cargo fmt --check (this package only -- see comment)
-        run: cargo fmt -p general-mna -- --check
-
-      - name: cargo clippy (default features -- no Python build dependency)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-
-      - name: cargo test (default features)
-        run: cargo test --workspace --release
-
-      # Not -D warnings: this crate currently has ~13 broken rustdoc intra-doc links (mostly
-      # doc-comment references to symbols that actually live in the general-simulator/spice-lsp
-      # repos, or to private items) -- a real cleanup, but out of scope for wiring up CI itself.
-      # cargo doc still fails this step outright on a genuine doc-build error, just not on warnings.
-      - name: cargo doc
-        run: cargo doc --workspace --no-deps
-
-  # This job runs `make test` itself, not a copy of its commands, so the gate AGENTS.md,
-  # README.md and CONTRIBUTING.md document and the check a pull request shows are one gate
-  # (#107). Before #107 CI ran only the cargo half: the Python unittest suite, `compileall`
-  # and `scripts/validate_notebooks.py` -- the checks of the PyO3 binding against SymPy and
-  # the hand derivations, and of the three published notebooks -- never ran on a pull request.
+  # The gate. This job runs scripts/gates.sh itself, not a copy of its commands, so the gate
+  # AGENTS.md, README.md and CONTRIBUTING.md document and the check a pull request shows are one
+  # gate (#107, gsim-core#170 rule 6; `scripts/check-documented-gate-is-ci.sh` holds this).
+  # Before #107 CI ran only the cargo half: the Python unittest suite, `compileall` and
+  # `scripts/validate_notebooks.py` -- the checks of the PyO3 binding against SymPy and the hand
+  # derivations, and of the three published notebooks -- never ran on a pull request. The
+  # default-features clippy, test and doc that a separate `rust` job used to run are in the gate
+  # too, so that job is gone rather than kept as a second spelling.
   #
   # What this job does NOT cover:
   # - `python/tests/test_pdf_reproducibility.py` runs and is SKIPPED: the runner has no TeX
@@ -153,8 +71,8 @@ jobs:
   #   The skip is printed by name in this job's log ("skipped 'pdflatex is not installed'").
   # - `make artifacts` and the notebook/PDF drift diff (generator runs, author's step).
   # - Only Python 3.12 and the pinned SymPy/NumPy below, not the range pyproject.toml allows.
-  rust-python:
-    name: make test (the documented gate, Python half included) + python-feature tests
+  gates:
+    name: Gates (scripts/gates.sh, the documented gate)
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -231,11 +149,19 @@ jobs:
       - name: Install the Python test dependencies
         run: python -m pip install "sympy==1.14.0" "numpy==2.5.1"
 
-      # Builds the binding (`python/build_binding.sh`, the `binding` prerequisite), then
-      # cargo fmt, cargo clippy --features python, cargo test, the Python unittest suite,
-      # compileall and the notebook validation -- see the `test` target in the Makefile.
-      - name: make test
-        run: make test
+      # What it runs, and what it leaves to other jobs, is in its own header.
+      - name: scripts/gates.sh
+        run: ./scripts/gates.sh
 
-      - name: cargo test (python feature)
-        run: cargo test --workspace --release --features python
+  # gsim-core#158/#170: the skills and checks every repository of the project carries are copies
+  # of gsim-core's, listed in .agents/skills/COPIED_FROM_GSIM_CORE. check-skill-copies.sh fetches
+  # gsim-core's default branch over the network to compare bytes, which is why it runs here and
+  # not in scripts/gates.sh; the other two shared checks run in both places.
+  shared-files-match-gsim-core:
+    name: The files copied from gsim-core match it
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./scripts/check-skill-copies.sh
+      - run: ./scripts/check-advertised-gates-tracked.sh
+      - run: ./scripts/check-anchored-statements.sh

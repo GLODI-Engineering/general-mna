@@ -7,9 +7,10 @@ verified converter state-space-averaging reports.
 ## Authority order
 
 1. Mechanical gates: hooks, formatters, Clippy, tests, and artifact validators.
-2. Skills in `.claude/skills/<name>/SKILL.md` for recurring workflows.
-3. This file.
-4. Architecture and verification documents under `docs/`.
+2. **[`.agents/skills/`](.agents/skills/README.md)**: documentation, and every deletion or rename, follows [`write-documentation`](.agents/skills/write-documentation/SKILL.md); every gate, check and copied file follows [`write-a-gate`](.agents/skills/write-a-gate/SKILL.md). Both are copies of gsim-core's, checked by `check-skill-copies.sh`. Change them there first.
+3. Skills in `.claude/skills/<name>/SKILL.md` for this repository's recurring workflows.
+4. This file.
+5. Architecture and verification documents under `docs/`.
 
 Never bypass a failing hook. Fix the cause.
 
@@ -70,11 +71,9 @@ to hold at a time.
 
 ## Required gates
 
-Before committing, use the `commit` skill and run:
-
-```bash
-make test
-```
+Before committing, use the `commit` skill and run the gate, `./scripts/gates.sh` (`make test`
+runs the same file). CI's "Gates" job runs it too, so what passes here is what a pull request
+shows (gsim-core#170, rule 6). Its header says what it leaves to other jobs and to the author.
 
 When converter equations, bindings, notebook generation, or report generation
 change, also run:
@@ -100,6 +99,8 @@ ordering, DC operating point, transfer coefficients, poles, and zeros.
 | Gate, review, and commit changes | `.claude/skills/commit/SKILL.md` |
 | Verify an MNA or converter model | `.claude/skills/verify-circuit-model/SKILL.md` |
 | Preserve a costly reproducible discovery | `.claude/skills/record-gotcha/SKILL.md` |
+| Write or change documentation; delete or rename code | `.agents/skills/write-documentation/SKILL.md` (shared, from gsim-core) |
+| Add, change or rely on a gate, check or copied file | `.agents/skills/write-a-gate/SKILL.md` (shared, from gsim-core) |
 
 Tools without project-skill discovery must open the matching `SKILL.md` and
 follow it directly.

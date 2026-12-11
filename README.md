@@ -409,12 +409,8 @@ Generated reports:
 - [`artifacts/boost_converter_state_space.pdf`](artifacts/boost_converter_state_space.pdf)
 - [`artifacts/buck_boost_converter_state_space.pdf`](artifacts/buck_boost_converter_state_space.pdf)
 
-Regenerate and verify everything with:
-
-```bash
-make artifacts
-make test
-```
+Regenerate everything with `make artifacts`, then run the gate, `./scripts/gates.sh` (`make test`
+runs the same file).
 
 Both the notebooks and the reports are reproducible builds: an unchanged model regenerates
 them byte for byte, so `git diff --exit-code -- notebooks artifacts` after `make artifacts`
@@ -440,15 +436,9 @@ general-spice-core = { path = "../spice-lsp/servers/core", version = "0.1.0" }
 for a local checkout with the sibling repository beside it, and the `version`
 is what a build from crates.io resolves.
 
-Quality gates:
-
-```bash
-cargo fmt -p general-mna -- --check
-cargo clippy --all-targets -- -D warnings
-cargo test --all-targets
-```
-
-`-p general-mna`, never `cargo fmt --all`: `--all` walks the sibling `path`
+The quality gate is one file, [`scripts/gates.sh`](scripts/gates.sh), and CI runs that same file:
+read it for the commands, and for what it leaves to other jobs. Every cargo invocation in it names
+`-p general-mna`, and never `cargo fmt --all`: `--all` walks the sibling `path`
 dependencies above into `general-simulator`'s and `spice-lsp`'s own workspaces
 and checks around a hundred files in three other repositories, most of them
 crates this one does not depend on. Formatting those is their repositories'

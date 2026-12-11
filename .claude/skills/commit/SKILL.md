@@ -12,7 +12,7 @@ description: Run the complete general-mna quality gate, review and stage the dif
 3. Run the standard gate:
 
    ```bash
-   make test
+   ./scripts/gates.sh
    ```
 
 4. If equations, converter models, Python bindings, notebooks, PDFs, or their
@@ -34,7 +34,7 @@ description: Run the complete general-mna quality gate, review and stage the dif
    change to a reported equation, not a rebuild — treat it as one.
 
    The double run that proves this is a test, not a step here:
-   `python/tests/test_pdf_reproducibility.py`, which `make test` in step 3
+   `python/tests/test_pdf_reproducibility.py`, which the gate in step 3
    already ran. It compiles each committed `.tex` in a temporary directory and
    fails if the bytes move. It skips where `pdflatex` is absent, which is why
    step 3 does not replace this step: a skipped test proves nothing, and CI has
