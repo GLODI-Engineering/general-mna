@@ -574,6 +574,35 @@ pub fn load_str(
     let width = raw_header.len();
     let header: Vec<String> = raw_header.iter().map(|field| sanitise(field)).collect();
 
+    let samples = &lines[1..];
+    if samples.is_empty() {
+        return Err(WaveFileError::NoData {
+            path: path.to_path_buf(),
+        });
+    }
+
+    // The file's shape is settled before any option is applied to it, so a file that is not
+    // classic CSV is reported as that, rather than as a column or a name count that its
+    // misread header happened not to match.
+    for (row, (number, line)) in samples.iter().enumerate() {
+        if let Some(found) = line_shape(line) {
+            return Err(not_classic(*number, found));
+        }
+        // The line straight after the header is where a preamble, a units row or a second
+        // header shows itself: text where the first sample should be. Named as that, with where
+        // the samples do start, rather than as a field that is "not a number".
+        if row == 0 && !begins_with_a_number(&split(line).collect::<Vec<_>>()) {
+            let first_sample = samples
+                .iter()
+                .find(|(_, later)| begins_with_a_number(&split(later).collect::<Vec<_>>()))
+                .map(|(later, _)| *later);
+            return Err(not_classic(
+                *number,
+                CsvDeviation::TextAfterHeader { first_sample },
+            ));
+        }
+    }
+
     let time_index = resolve_column(&options.time, &header, width, path)?;
     let value_indices: Vec<usize> = match &options.columns {
         Some(requested) => requested
@@ -619,33 +648,10 @@ pub fn load_str(
         });
     }
 
-    let samples = &lines[1..];
-    if samples.is_empty() {
-        return Err(WaveFileError::NoData {
-            path: path.to_path_buf(),
-        });
-    }
-
     let mut times: Vec<f64> = Vec::new();
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); value_indices.len()];
-    for (row, (number, line)) in samples.iter().enumerate() {
-        if let Some(found) = line_shape(line) {
-            return Err(not_classic(*number, found));
-        }
+    for (number, line) in samples {
         let fields: Vec<&str> = split(line).collect();
-        // The line straight after the header is where a preamble, a units row or a second
-        // header shows itself: text where the first sample should be. Named as that, with where
-        // the samples do start, rather than as a field that is "not a number".
-        if row == 0 && !begins_with_a_number(&fields) {
-            let first_sample = samples
-                .iter()
-                .find(|(_, later)| begins_with_a_number(&split(later).collect::<Vec<_>>()))
-                .map(|(later, _)| *later);
-            return Err(not_classic(
-                *number,
-                CsvDeviation::TextAfterHeader { first_sample },
-            ));
-        }
         if fields.len() != width {
             return Err(WaveFileError::RaggedRow {
                 path: path.to_path_buf(),
@@ -1041,6 +1047,33 @@ TIME,CH1,CH2
         )
         .unwrap();
         assert_eq!(table.columns[0], vec![(0.0, 9.5), (1.0, 19.5)]);
+    }
+
+    /// The file's shape is reported before any option is applied to it: with `outputs=` set,
+    /// a preamble file used to be refused for a name count its misread header did not match.
+    #[test]
+    fn the_shape_is_reported_before_the_options_are_checked() {
+        let text = "Record Length,2000,,\nSample Interval,1.0E-06,,\nTIME,VIN,VOUT,\n-1e-4,5,0,\n";
+        let error = load_str(
+            text,
+            &here(),
+            &LoadOptions {
+                names: Some(vec!["a".to_string(), "b".to_string()]),
+                columns: Some(vec![ColumnRef::Name("VIN".to_string())]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            WaveFileError::NotClassicCsv {
+                path: here(),
+                line: 2,
+                found: CsvDeviation::TextAfterHeader {
+                    first_sample: Some(4)
+                },
+            }
+        );
     }
 
     /// A semicolon, a tab or aligned spaces is refused, and the message names which: the user
