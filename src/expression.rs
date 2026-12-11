@@ -184,6 +184,12 @@ impl Expression {
         if trimmed.is_empty() {
             return Err("empty scalar value".into());
         }
+        // Arithmetic first when an operator is present: the number grammar ignores whatever
+        // follows a magnitude suffix (`10kOhm` is `10k`), so it would read `1k*rbase` as `1000`
+        // and drop the rest without a word (#125).
+        if has_operator(trimmed) {
+            return Arithmetic::parse(trimmed).map_err(|message| arithmetic_error(raw, &message));
+        }
         match parse_spice_number(trimmed) {
             Some(value) => Ok(Self::Constant(value)),
             // Before the symbol fallback: `nan` and `inf` are simple symbols by spelling, so
@@ -200,9 +206,231 @@ impl Expression {
             // readable output and a cross-crate contract. The case-insensitivity a netlist
             // needs lives in `resolve_symbol` instead, which canonicalizes the *lookup*.
             None if is_simple_symbol(trimmed) => Ok(Self::Symbol(trimmed.to_string())),
-            None => Err(format!(
-                "unsupported scalar expression '{raw}'; use a number or symbol"
-            )),
+            // Arithmetic, as `.param pw={duty*tper-2*td}` writes it (#125). Tried last, so
+            // nothing the two arms above accepted is read any differently.
+            None => Arithmetic::parse(trimmed).map_err(|message| arithmetic_error(raw, &message)),
+        }
+    }
+}
+
+fn arithmetic_error(raw: &str, message: &str) -> String {
+    format!(
+        "unsupported scalar expression '{raw}': {message}; a value is a number, a symbol, or \
+         arithmetic over them with + - * / ( ) and sqrt()"
+    )
+}
+
+/// Whether `value` holds an operator, as opposed to only a number's own sign characters: a
+/// leading sign, or the sign of an exponent (`1e-3`, `2.5E+6`).
+fn has_operator(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.iter().enumerate().any(|(index, byte)| match byte {
+        b'*' | b'/' | b'(' | b')' | b'^' => true,
+        b'+' | b'-' if index > 0 => {
+            let exponent_sign = matches!(bytes[index - 1], b'e' | b'E')
+                && index >= 2
+                && (bytes[index - 2].is_ascii_digit() || bytes[index - 2] == b'.');
+            !exponent_sign
+        }
+        _ => false,
+    })
+}
+
+/// The arithmetic a netlist value may be written in: `+ - * /`, parentheses, a sign, and
+/// `sqrt()`, over SPICE numbers and symbols (#125).
+///
+/// The result is the same symbolic [`Expression`] the stamps build, made with its own
+/// operators, so a `.param` written `{rbase*2}` reaches the equations as `2*rbase` rather than
+/// as a number folded at parse time. Constants meeting constants do fold, as they do anywhere
+/// in this crate. Anything else -- `**`, `^`, another function, a comparison -- is refused
+/// with the position it was found at, never dropped.
+struct Arithmetic<'a> {
+    source: &'a str,
+    position: usize,
+}
+
+impl<'a> Arithmetic<'a> {
+    fn parse(source: &'a str) -> Result<Expression, String> {
+        let mut parser = Self {
+            source,
+            position: 0,
+        };
+        let expression = parser.sum()?;
+        parser.skip_space();
+        match parser.peek() {
+            // Folding constants can overflow where no single number did: `1e308*10`.
+            None if matches!(expression, Expression::Constant(value) if !value.is_finite()) => {
+                Err("the value is not a finite number".into())
+            }
+            None => Ok(expression),
+            Some(character) => Err(parser.unexpected(character)),
+        }
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.source[self.position..].chars().next()
+    }
+
+    fn skip_space(&mut self) {
+        while self.peek().is_some_and(char::is_whitespace) {
+            self.position += 1;
+        }
+    }
+
+    fn unexpected(&self, character: char) -> String {
+        let rest = &self.source[self.position..];
+        if rest.starts_with("**") || character == '^' {
+            return "exponentiation is not supported".into();
+        }
+        format!("unexpected '{character}' at column {}", self.position + 1)
+    }
+
+    /// `term (('+' | '-') term)*`
+    fn sum(&mut self) -> Result<Expression, String> {
+        let mut value = self.product()?;
+        loop {
+            self.skip_space();
+            match self.peek() {
+                Some('+') => {
+                    self.position += 1;
+                    value = value + self.product()?;
+                }
+                Some('-') => {
+                    self.position += 1;
+                    value = value - self.product()?;
+                }
+                _ => return Ok(value),
+            }
+        }
+    }
+
+    /// `factor (('*' | '/') factor)*`
+    fn product(&mut self) -> Result<Expression, String> {
+        let mut value = self.signed()?;
+        loop {
+            self.skip_space();
+            match self.peek() {
+                Some('*') if !self.source[self.position..].starts_with("**") => {
+                    self.position += 1;
+                    value = value * self.signed()?;
+                }
+                Some('/') => {
+                    self.position += 1;
+                    let divisor = self.signed()?;
+                    value = match (value, divisor) {
+                        (_, divisor) if divisor.is_zero() => return Err("division by zero".into()),
+                        // Divided, not multiplied by a reciprocal: `6/3` is `2` exactly.
+                        (Expression::Constant(left), Expression::Constant(right)) => {
+                            Expression::Constant(left / right)
+                        }
+                        (value, divisor) => value * divisor.reciprocal(),
+                    };
+                }
+                _ => return Ok(value),
+            }
+        }
+    }
+
+    /// `('-' | '+') signed | atom`
+    fn signed(&mut self) -> Result<Expression, String> {
+        self.skip_space();
+        match self.peek() {
+            Some('-') => {
+                self.position += 1;
+                Ok(-self.signed()?)
+            }
+            Some('+') => {
+                self.position += 1;
+                self.signed()
+            }
+            _ => self.atom(),
+        }
+    }
+
+    /// A number, a symbol, `sqrt(sum)`, or `(sum)`.
+    fn atom(&mut self) -> Result<Expression, String> {
+        self.skip_space();
+        let start = self.position;
+        match self.peek() {
+            Some('(') => {
+                self.position += 1;
+                let inner = self.sum()?;
+                self.close()?;
+                Ok(inner)
+            }
+            Some(c) if c.is_ascii_digit() || c == '.' => {
+                self.number_token();
+                let token = &self.source[start..self.position];
+                parse_spice_number(token)
+                    .map(Expression::Constant)
+                    .ok_or_else(|| format!("'{token}' is not a finite number"))
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                while self
+                    .peek()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | '.'))
+                {
+                    self.position += 1;
+                }
+                let name = &self.source[start..self.position];
+                self.skip_space();
+                if self.peek() == Some('(') {
+                    if !name.eq_ignore_ascii_case("sqrt") {
+                        return Err(format!("function '{name}' is not supported"));
+                    }
+                    self.position += 1;
+                    let inner = self.sum()?;
+                    self.close()?;
+                    if let Expression::Constant(value) = inner {
+                        if value < 0.0 {
+                            return Err(format!("sqrt of a negative number ({value})"));
+                        }
+                    }
+                    return Ok(inner.sqrt());
+                }
+                if is_non_finite_number(name) {
+                    return Err(format!("'{name}' is not a finite number"));
+                }
+                Ok(Expression::Symbol(name.to_string()))
+            }
+            Some(character) => Err(self.unexpected(character)),
+            None => Err("the expression ends where a value was expected".into()),
+        }
+    }
+
+    fn close(&mut self) -> Result<(), String> {
+        self.skip_space();
+        match self.peek() {
+            Some(')') => {
+                self.position += 1;
+                Ok(())
+            }
+            Some(character) => Err(self.unexpected(character)),
+            None => Err("a '(' is never closed".into()),
+        }
+    }
+
+    /// Digits and points, an exponent if one follows, then a magnitude suffix's letters.
+    fn number_token(&mut self) {
+        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == '.') {
+            self.position += 1;
+        }
+        let rest = &self.source.as_bytes()[self.position..];
+        if matches!(rest.first(), Some(b'e' | b'E')) {
+            let digits_at = if matches!(rest.get(1), Some(b'+' | b'-')) {
+                2
+            } else {
+                1
+            };
+            if rest.get(digits_at).is_some_and(u8::is_ascii_digit) {
+                self.position += digits_at;
+                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    self.position += 1;
+                }
+            }
+        }
+        while self.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+            self.position += 1;
         }
     }
 }
@@ -665,6 +893,57 @@ mod tests {
         // multiplication. Within one ULP of the exact value, which is what the fallback costs.
         let value = parse_spice_number("300.n").expect("300.n");
         assert!((value - 3e-7).abs() <= f64::EPSILON * 3e-7);
+    }
+
+    #[test]
+    fn parses_arithmetic_over_numbers_and_symbols() {
+        // #125: these were dropped from `.param` before, and refused as device values.
+        let x = || Expression::symbol("rbase");
+        let parse = |raw| Expression::parse_scalar(raw).unwrap();
+        assert_eq!(parse("{rbase*2}"), x() * Expression::Constant(2.0));
+        assert_eq!(parse("{rbase+0}"), x());
+        assert_eq!(parse("{ 1/FS }"), Expression::symbol("FS").reciprocal());
+        assert_eq!(
+            parse("{DUTY*TPER-2*TD}"),
+            Expression::symbol("DUTY") * Expression::symbol("TPER")
+                - Expression::Constant(2.0) * Expression::symbol("TD")
+        );
+        assert_eq!(
+            parse("{sqrt(2)*VAC}"),
+            Expression::Constant(2f64.sqrt()) * Expression::symbol("VAC")
+        );
+        assert_eq!(parse("{-rbase}"), -x());
+        assert_eq!(parse("{(1k+1k)/2}"), Expression::Constant(1000.0));
+        assert_eq!(parse("{2e-3*rbase}"), Expression::Constant(2e-3) * x());
+        assert_eq!(parse("{1k*rbase}"), Expression::Constant(1e3) * x());
+        assert_eq!(parse("{2m+rbase}"), Expression::Constant(2e-3) + x());
+        assert_eq!(
+            parse("{1meg/rbase}"),
+            Expression::Constant(1e6) * x().reciprocal()
+        );
+        // Divided, not multiplied by a reciprocal: the same bits as the literal.
+        assert_eq!(parse("{6/3}"), Expression::Constant(2.0));
+        assert_eq!(parse("{1/3}"), Expression::Constant(1.0 / 3.0));
+    }
+
+    #[test]
+    fn refuses_arithmetic_it_cannot_represent_and_says_why() {
+        for (raw, reason) in [
+            ("{a**2}", "exponentiation"),
+            ("{a^2}", "exponentiation"),
+            ("{pow(a,2)}", "function 'pow'"),
+            ("{1/0}", "division by zero"),
+            ("{a/(b-b)}", "division by zero"),
+            ("{a+}", "ends where a value was expected"),
+            ("{(a+b}", "never closed"),
+            ("{inf*2}", "'inf' is not a finite number"),
+            ("{1e308*10}", "not a finite number"),
+            ("{sqrt(-4)}", "sqrt of a negative"),
+            ("{a>b}", "unexpected '>'"),
+        ] {
+            let message = Expression::parse_scalar(raw).unwrap_err();
+            assert!(message.contains(reason), "{raw}: {message}");
+        }
     }
 
     #[test]
