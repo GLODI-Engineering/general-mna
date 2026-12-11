@@ -123,6 +123,16 @@ impl Factored {
         &self.permutation
     }
 
+    /// How many entries of `L` and `U` are stored as nonzero, `L`'s implied unit diagonal not
+    /// counted: the fill this factorisation produced plus the original entries it kept.
+    ///
+    /// A measurement for the sparse-solver series (#83, #103): the governing cost of a sparse LU
+    /// is this count, and comparing it with the matrix's own nonzeros is how fill-in is counted
+    /// rather than asserted.
+    pub fn stored_nonzeros(&self) -> usize {
+        self.lu.iter().filter(|value| **value != 0.0).count()
+    }
+
     /// Solves `A·x = b` for one right-hand side, by substitution alone.
     ///
     /// `None` when `b`'s length is not the order of the system. No elimination happens here —
