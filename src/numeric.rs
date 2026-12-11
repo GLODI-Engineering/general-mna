@@ -199,6 +199,7 @@ impl MnaSystem {
             rebuilds,
             environment,
             sources: _,
+            view: _,
         } = cache;
         let environment = environment.refresh(self, values);
         self.evaluate_sources_into(environment, &mut out.b, &mut out.input_values, &mut out.u)?;
@@ -225,6 +226,74 @@ impl MnaSystem {
 
         self.write_names(out);
         Ok(())
+    }
+
+    /// [`evaluate_cached_into`](Self::evaluate_cached_into), answered as borrows rather than
+    /// written into the caller's buffers (#117).
+    ///
+    /// On a step the cache answers, `evaluate_cached_into` still copies the held `A` and `K`
+    /// into `out` and compares `out`'s names with this system's. This copies and compares
+    /// nothing: the returned [`NumericView`] points at the cache's held `A` and `K`, at `B`,
+    /// `input_values` and `u` evaluated into buffers the cache keeps, and at this system's own
+    /// names. Measured through general-simulator's `benches/three_leg_bridge.cir`, that is
+    /// about 94 ns of a 968 ns cached call, against a control timed in the same run.
+    ///
+    /// # What it costs the caller
+    ///
+    /// The view borrows `cache` for as long as it lives, so no other call can use that cache
+    /// meanwhile -- an [`evaluate_u_cached_into`](Self::evaluate_u_cached_into) for the previous
+    /// step's sources has to come first, or use another cache. A caller that needs to keep the
+    /// result past the next call converts it with [`NumericMnaSystem::from`], which is what
+    /// `evaluate_cached_into` was saving them.
+    ///
+    /// Validated exactly as `evaluate_cached_into` is, and equal to [`evaluate`](Self::evaluate)
+    /// bit for bit -- tested across the same stepped run, with a parameter change and changes of
+    /// system. A hit allocates nothing.
+    pub fn evaluate_cached_view<'a>(
+        &'a self,
+        values: &BTreeMap<String, f64>,
+        cache: &'a mut EvaluationCache,
+    ) -> Result<NumericView<'a>, EvaluationError> {
+        let EvaluationCache {
+            watched,
+            held,
+            reuses,
+            rebuilds,
+            environment,
+            sources: _,
+            view,
+        } = cache;
+        let environment = environment.refresh(self, values);
+        self.evaluate_sources_into(
+            environment,
+            &mut view.b,
+            &mut view.input_values,
+            &mut view.u,
+        )?;
+
+        let same_system = held.as_ref().is_some_and(|held| held.was_filled_from(self));
+        let hit = matches!(held, Some(h) if same_system && h.answers(watched, environment));
+        if hit {
+            *reuses += 1;
+        } else {
+            evaluate_matrix_into(&self.a, environment, &mut view.a)?;
+            evaluate_matrix_into(&self.k, environment, &mut view.k)?;
+            if !same_system {
+                *watched = self.memoryless_symbols().into_iter().collect();
+            }
+            Held::store(held, self, watched, environment, &view.a, &view.k);
+            *rebuilds += 1;
+        }
+        let held = held.as_ref().expect("held on every path above");
+        Ok(NumericView {
+            a: &held.a,
+            k: &held.k,
+            b: &view.b,
+            unknowns: &self.unknowns,
+            inputs: &self.inputs,
+            input_values: &view.input_values,
+            u: &view.u,
+        })
     }
 
     /// The symbols `A` and `K` read, transitively through `parameter_defaults`.
@@ -842,6 +911,67 @@ pub struct EvaluationCache {
     environment: EnvironmentMemo,
     /// Buffers [`MnaSystem::evaluate_u_cached_into`] computes `u` from and does not return.
     sources: SourceScratch,
+    /// Where [`MnaSystem::evaluate_cached_view`] evaluates `B`, `input_values`, `u`, and a
+    /// missed `A` and `K`, so that the view it returns can borrow them (#117).
+    view: ViewScratch,
+}
+
+/// An evaluated system as borrows of an [`EvaluationCache`] and the [`MnaSystem`] it was
+/// evaluated from, returned by [`MnaSystem::evaluate_cached_view`] (#117).
+///
+/// The fields are those of [`NumericMnaSystem`], with the same meanings and the same
+/// conventions, borrowed instead of owned. [`NumericMnaSystem::from`] makes the owned copy.
+#[derive(Debug, Clone, Copy)]
+pub struct NumericView<'a> {
+    /// Memoryless matrix, the cache's held one.
+    pub a: &'a Matrix<f64>,
+    /// Storage matrix, the cache's held one.
+    pub k: &'a Matrix<f64>,
+    /// Independent-source incidence matrix.
+    pub b: &'a Matrix<f64>,
+    /// Unknown names, the system's own.
+    pub unknowns: &'a [String],
+    /// Input names, the system's own.
+    pub inputs: &'a [String],
+    /// Source values in `inputs` order.
+    pub input_values: &'a [f64],
+    /// `B * input_values`.
+    pub u: &'a [f64],
+}
+
+impl From<NumericView<'_>> for NumericMnaSystem {
+    fn from(view: NumericView<'_>) -> Self {
+        Self {
+            a: view.a.clone(),
+            k: view.k.clone(),
+            b: view.b.clone(),
+            unknowns: view.unknowns.to_vec(),
+            inputs: view.inputs.to_vec(),
+            input_values: view.input_values.to_vec(),
+            u: view.u.to_vec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ViewScratch {
+    a: Matrix<f64>,
+    k: Matrix<f64>,
+    b: Matrix<f64>,
+    input_values: Vec<f64>,
+    u: Vec<f64>,
+}
+
+impl Default for ViewScratch {
+    fn default() -> Self {
+        Self {
+            a: Matrix::filled(0, 0, 0.0),
+            k: Matrix::filled(0, 0, 0.0),
+            b: Matrix::filled(0, 0, 0.0),
+            input_values: Vec::new(),
+            u: Vec::new(),
+        }
+    }
 }
 
 /// The matrices a cache holds, and the values the watched symbols had when they were built.
@@ -2295,6 +2425,7 @@ mod the_into_forms_agree_with_evaluate_bit_for_bit {
         let mut u_into = Vec::new();
         let mut cache = EvaluationCache::new(&closed);
         let mut fresh_cache = EvaluationCache::new(&closed);
+        let mut view_cache = EvaluationCache::new(&closed);
 
         for step in 0..24 {
             // Closed for 8 steps, open for 8, closed again: two changes of configuration.
@@ -2329,6 +2460,20 @@ mod the_into_forms_agree_with_evaluate_bit_for_bit {
                 let owned = system.evaluate_cached(&v, &mut fresh_cache).unwrap();
                 assert_identical(&expected, &owned, &format!("evaluate_cached, {what}"));
 
+                // The borrowed form, on a cache of its own carried across configurations, and
+                // with the previous step's sources asked for first, as its caller must (#117).
+                let previous = values(step.saturating_sub(1));
+                let mut u_view = Vec::new();
+                system
+                    .evaluate_u_cached_into(&previous, &mut view_cache, &mut u_view)
+                    .unwrap();
+                let view = system.evaluate_cached_view(&v, &mut view_cache).unwrap();
+                assert_identical(
+                    &expected,
+                    &NumericMnaSystem::from(view),
+                    &format!("evaluate_cached_view, {what}"),
+                );
+
                 // The previous step's values, as a trapezoidal step asks for them, through the
                 // same cache as the step's own evaluation.
                 let previous = values(step.saturating_sub(1));
@@ -2342,12 +2487,15 @@ mod the_into_forms_agree_with_evaluate_bit_for_bit {
                 );
             }
         }
-        assert!(
-            cache.reuses() > 0 && cache.rebuilds() > 1,
-            "the run did not exercise both the reuse and the rebuild path: {} reuses, {} rebuilds",
-            cache.reuses(),
-            cache.rebuilds()
-        );
+        for (what, cache) in [("into", &cache), ("view", &view_cache)] {
+            assert!(
+                cache.reuses() > 0 && cache.rebuilds() > 1,
+                "{what}: the run did not exercise both the reuse and the rebuild path: {} \
+                 reuses, {} rebuilds",
+                cache.reuses(),
+                cache.rebuilds()
+            );
+        }
     }
 
     #[test]
