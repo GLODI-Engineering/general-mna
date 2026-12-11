@@ -62,4 +62,4 @@ pub use system_builder::{
     build_system, parse_and_flatten, parse_and_flatten_typed, NetlistError, System,
 };
 pub use transient_source::{PwlPoints, TransientFunction};
-pub use wave_file::{ColumnRef, LoadOptions, TimeShift, WaveFileError, WaveTable};
+pub use wave_file::{ColumnRef, CsvDeviation, LoadOptions, TimeShift, WaveFileError, WaveTable};

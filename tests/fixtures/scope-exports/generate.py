@@ -5,9 +5,9 @@
 
 They are **synthetic**. Nobody has yet handed this project a capture off a real instrument, so
 every byte here was written by this script. What they reproduce is not any one vendor's export
--- a sniffer that had to recognise a particular vendor would be wrong about the next one, which
-is why `wave_file.rs` skips a preamble by shape instead -- but the **shapes** a capture can
-arrive in, one file per shape:
+but the **shapes** a capture can arrive in, one file per shape. Since general-mna#149 the
+loader reads classic CSV only, so most of these shapes are refused, each by name; the corpus
+pins what a user is told about each one:
 
   * a time column centred on the trigger, so it starts negative;
   * a metadata preamble of a different width from the data, with the channel names on the last
@@ -24,9 +24,8 @@ matters is that a reader can see at a glance whether the numbers survived the tr
 
 # Provenance of the shapes
 
-The negative time base, the vendor-specific preamble and the channel-named header are stated in
-`src/wave_file.rs`'s own module doc as the three things that decide whether a real capture
-loads. The sample-index-plus-`Start`/`Increment` shape is how the `RigolWFM` project's reader
+The negative time base, the vendor-specific preamble and the channel-named header are the
+shapes a real instrument export commonly has. The sample-index-plus-`Start`/`Increment` shape is how the `RigolWFM` project's reader
 derives time from a Rigol DS2000/DS4000 CSV (`offset + scale * x`, two header lines).
 
 The rest -- which exact keys appear in a preamble, how many digits a vendor prints -- is

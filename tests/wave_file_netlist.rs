@@ -205,72 +205,29 @@ fn the_capture_starts_at_zero_unless_told_otherwise() {
     }
 }
 
-/// `tstart=`/`tstep=` are how a netlist supplies the time base of an export that keeps it in
-/// the header: a sample index in column one, `Start` and `Increment` above it.
-///
-/// Three things are asserted together because they are one behaviour: the index column's own
-/// values are discarded, the real time base takes their place in the netlist's own number
-/// grammar (`500u`, not a second grammar for this block), and `tshift=auto` then treats the
-/// synthesised times exactly as it treats a file's own -- a capture starting at `-5 ms` still
-/// arrives at `t = 0`.
+/// The fields that configured the tolerant loader are refused by name, each saying what
+/// replaced it, rather than as unknown fields (general-mna#149). `skip=0` is in the list
+/// because an editor wrote it by default, and a deck that carries it should say why it no
+/// longer loads.
 #[test]
-fn a_time_base_can_be_given_as_a_start_and_a_step() {
-    let capture = Capture::new("tstep", "X,CH1,CH2,Start,Increment\n0,1,2\n1,3,4\n2,5,6\n");
-    let source = format!(
-        "SCOPE kind=filewave path={} tstart=-1m tstep=500u\n",
-        capture.netlist_path()
-    );
-    match &blocks_of(&source).unwrap()[0].kind {
-        BlockKind::FileWave { columns, .. } => {
-            assert_eq!(
-                columns[0],
-                vec![(0.0, 1.0), (500e-6, 3.0), (1e-3, 5.0)],
-                "start + step * row, shifted to zero by the default tshift"
-            );
-        }
-        other => panic!("expected a FileWave, got {other:?}"),
+fn the_fields_of_the_tolerant_loader_are_refused_by_name() {
+    let capture = Capture::new("removed", "TIME,CH1\n0,1\n1,2\n");
+    for (field, replaced_by) in [
+        ("skip=0", "line 1 is always the column header"),
+        ("delim=comma", "the separator is always a comma"),
+        ("tstep=1m", "the time column is always read"),
+        ("tstart=0", "the time column is always read"),
+        ("time=none", "a capture must have a time column"),
+    ] {
+        let source = format!(
+            "SCOPE kind=filewave path={} {field}\n",
+            capture.netlist_path()
+        );
+        let error = blocks_of(&source).unwrap_err();
+        assert!(error.contains("line 1: device 'SCOPE'"), "{field}: {error}");
+        assert!(error.contains("removed"), "{field}: {error}");
+        assert!(error.contains(replaced_by), "{field}: {error}");
     }
-}
-
-/// `tstart=` without `tstep=` is refused: the sample interval is the one number the file does
-/// not hold, and a time base given by halves would have to be completed by a guess.
-#[test]
-fn a_start_without_a_step_is_refused() {
-    let capture = Capture::new("tstart-only", "X,CH1\n0,1\n1,2\n2,3\n");
-    let source = format!(
-        "SCOPE kind=filewave path={} tstart=-1m\n",
-        capture.netlist_path()
-    );
-    let error = blocks_of(&source).unwrap_err();
-    assert!(error.contains("tstart= needs tstep="), "{error}");
-}
-
-/// `time=none` with `tstep=` loads a file of pure amplitudes; without `tstep=` it is refused,
-/// naming the field to add (#91).
-#[test]
-fn time_none_reads_a_file_with_no_time_column() {
-    let capture = Capture::new("time-none", "0.5\n0.25\n0.125\n");
-    let source = format!(
-        "ADC kind=filewave path={} time=none tstep=1m\n",
-        capture.netlist_path()
-    );
-    match &blocks_of(&source).unwrap()[0].kind {
-        BlockKind::FileWave { columns, .. } => {
-            assert_eq!(columns[0], vec![(0.0, 0.5), (1e-3, 0.25), (2e-3, 0.125)]);
-        }
-        other => panic!("expected a FileWave, got {other:?}"),
-    }
-
-    let source = format!(
-        "ADC kind=filewave path={} time=none\n",
-        capture.netlist_path()
-    );
-    let error = blocks_of(&source).unwrap_err();
-    assert!(error.contains("line 1: device 'ADC'"), "{error}");
-    assert!(
-        error.contains("time=none") && error.contains("tstep="),
-        "{error}"
-    );
 }
 
 /// A sample index left as it is fails at parse time, with the loader's own diagnosis and the
@@ -282,17 +239,17 @@ fn a_sample_index_is_refused_through_the_netlist_too() {
     let error = blocks_of(&source).unwrap_err();
     assert!(error.contains("line 1: device 'SCOPE'"), "{error}");
     assert!(error.contains("sample index"), "{error}");
-    assert!(error.contains("tstep="), "and the remedy: {error}");
+    assert!(
+        error.contains("Convert the time column to seconds"),
+        "and the remedy: {error}"
+    );
 }
 
 /// Two columns that would claim one signal name are refused at parse time, where the netlist
 /// line is still on screen -- and `outputs=` is both the message's advice and the way out.
 #[test]
 fn two_channels_under_one_name_are_refused_and_outputs_is_the_way_out() {
-    let capture = Capture::new(
-        "units",
-        "x-axis,CH1,CH2\nsecond,Volt,Volt\n0,1,2\n1e-3,3,4\n",
-    );
+    let capture = Capture::new("units", "x-axis,Volt,Volt\n0,1,2\n1e-3,3,4\n");
     let refused = format!("SCOPE kind=filewave path={}\n", capture.netlist_path());
     let error = blocks_of(&refused).unwrap_err();
     assert!(error.contains("claim the same output name"), "{error}");
@@ -329,20 +286,17 @@ fn scale_and_offset_reach_the_breakpoints() {
     }
 }
 
-/// `delim=` takes a word for a character a whitespace-separated netlist field cannot hold.
+/// A file that is not classic CSV is refused at parse time, with the netlist position in front
+/// of the loader's own message: what classic CSV is, what was found, and where.
 #[test]
-fn the_separator_can_be_named_in_words() {
-    let capture = Capture::new("delim", "TIME\tCH1\n0\t1\n1\t2\n");
-    let source = format!(
-        "SCOPE kind=filewave path={} delim=tab\n",
-        capture.netlist_path()
-    );
-    match &blocks_of(&source).unwrap()[0].kind {
-        BlockKind::FileWave { columns, .. } => {
-            assert_eq!(columns[0], vec![(0.0, 1.0), (1.0, 2.0)]);
-        }
-        other => panic!("expected a FileWave, got {other:?}"),
-    }
+fn a_file_that_is_not_classic_csv_is_refused_through_the_netlist() {
+    let capture = Capture::new("tabs", "TIME\tCH1\n0\t1\n1\t2\n");
+    let source = format!("SCOPE kind=filewave path={}\n", capture.netlist_path());
+    let error = blocks_of(&source).unwrap_err();
+    assert!(error.contains("line 1: device 'SCOPE'"), "{error}");
+    assert!(error.contains("line 1: not classic CSV"), "{error}");
+    assert!(error.contains("tab-separated"), "{error}");
+    assert!(error.contains("Convert the file"), "{error}");
 }
 
 /// A file that is not there fails **at parse time**, with the netlist line and the file's own
@@ -375,7 +329,7 @@ fn a_bad_row_keeps_the_loaders_own_message() {
     let error = blocks_of(&source).unwrap_err();
     assert!(error.contains("line 1: device 'SCOPE'"), "{error}");
     assert!(error.contains("line 3"), "the file's own line: {error}");
-    assert!(error.contains("the first data row has 2"), "{error}");
+    assert!(error.contains("the header on line 1 has 2"), "{error}");
 }
 
 /// A capture driving a real circuit: the measured waveform becomes a voltage source through

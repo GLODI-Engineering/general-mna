@@ -3,37 +3,23 @@
 //! # Why a corpus, and why synthetic
 //!
 //! `wave_file.rs`'s unit tests are written in string literals: each one is a few lines chosen
-//! to exercise one branch. That is the right shape for a branch and the wrong shape for the
-//! question this file asks, which is **would a capture that came off an instrument load?** The
-//! answer depends on things no literal happens to contain -- a preamble of a different width
-//! from the data, CRLF, a trigger-centred time base, a units row between the names and the
-//! numbers, a first column that is a sample index rather than seconds.
+//! to exercise one branch. This file asks a different question: **what happens to a capture
+//! that came off an instrument?** Every file in `tests/fixtures/scope-exports/` was written by
+//! `generate.py` beside them, one per *shape* a capture arrives in: a preamble, CRLF, a
+//! trigger-centred time base, a units row, a sample index, another separator.
 //!
-//! No real export has reached this project yet, so every file in
-//! `tests/fixtures/scope-exports/` was written by `generate.py` beside them. They are honest
-//! about that: what they reproduce is the *shape* a capture arrives in, not any one vendor's
-//! bytes. When a real export does arrive it goes in alongside these, not instead of them.
+//! # Classic CSV only
 //!
-//! # What each test is for
-//!
-//! Every fixture gets one test, and the test states the outcome in full -- names, sample count,
-//! applied shift, the span of the time base. Not because all of it is interesting, but because
-//! a change in any of it is a change in what a user's capture becomes, and "the test still
-//! passes" should mean "their waveform is still the same waveform".
-//!
-//! Two tests pin a name this loader does not recover, each pointing at the issue that owns it
-//! (#51, #52, both closed as deliberate limits: the numbers are right and only the names fall
-//! back to a placeholder). A pinned behaviour is visible; an un-pinned one is rediscovered.
-//!
-//! Two more files were pinned here as outright defects until #49 and #50 were fixed. They are
-//! in the refused section now, which is what fixing them looked like: a capture that cannot be
-//! read correctly is refused by name, naming what would read it, rather than loaded into
-//! something plausible.
+//! Since general-mna#149 the loader reads classic CSV and nothing else. So most of this corpus
+//! is refused, and that is what it pins: for each shape, the exact deviation found, the line it
+//! was found on, and a message that says what classic CSV is and to convert the file. A shape
+//! that loads states its outcome in full (names, sample count, applied shift, span), because a
+//! change in any of it is a change in what a user's capture becomes.
 
 use std::path::{Path, PathBuf};
 
 use general_mna::wave_file::{
-    load, load_str, ColumnRef, LoadOptions, TimeBase, TimeShift, WaveFileError, WaveTable,
+    load, load_str, ColumnRef, CsvDeviation, LoadOptions, TimeShift, WaveFileError, WaveTable,
 };
 
 fn fixture(name: &str) -> PathBuf {
@@ -71,6 +57,13 @@ fn close(left: f64, right: f64) -> bool {
     (left - right).abs() <= 1e-12 * right.abs().max(1.0)
 }
 
+/// A two-channel capture in classic CSV, for the options below.
+const TWO_CHANNELS: &str = "TIME,CH1,CH2\n-1e-3,3.3,0.1\n0,3.3,0.2\n1e-3,0,0.3\n";
+
+fn two_channels(options: &LoadOptions) -> Result<WaveTable, WaveFileError> {
+    load_str(TWO_CHANNELS, Path::new("two-channels.csv"), options)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Shapes that load
 // ---------------------------------------------------------------------------------------------
@@ -96,65 +89,6 @@ fn two_columns_centred_on_the_trigger() {
     assert!(
         close(last, 10.0e-3),
         "and spans its 10 ms window, not {last}"
-    );
-}
-
-/// Seven narrow metadata lines, then a header of the data's own width, then three columns.
-///
-/// This is the shape the "the header is the last preamble line with the data's field count"
-/// rule exists for. Every line above the header has two fields against the data's three, so a
-/// loader that took the *first* line as the header would name the outputs `SYNTHETIC-2CH` and
-/// nothing.
-#[test]
-fn a_metadata_preamble_does_not_become_the_header() {
-    let table = loaded("metadata-preamble-two-channels.csv");
-
-    assert_eq!(
-        table.names,
-        ["CH1", "CH2"],
-        "both channels keep their instrument names"
-    );
-    assert_eq!(table.samples, 21);
-    assert!(close(table.applied_shift, 5.0e-3));
-    assert!(
-        close(table.columns[0][0].1, 3.3),
-        "CH1 is the drive, high at the trigger: {}",
-        table.columns[0][0].1
-    );
-}
-
-/// Tab-separated, which the delimiter sniffer has to find without being told.
-#[test]
-fn tabs_are_detected() {
-    let table = loaded("tab-separated.tsv");
-
-    assert_eq!(table.names, ["CH1"]);
-    assert_eq!(table.samples, 21);
-    assert!(close(table.applied_shift, 5.0e-3));
-}
-
-/// Aligned columns, no delimiter at all, under `#` and `%` comment lines.
-///
-/// The numbers load: whitespace splitting is the fallback and it works. The **names do not**.
-/// `%  t  drive  vc` is a comment line, dropped before the header is looked for, so the outputs
-/// fall back to `c2` and `c3` -- and a commented header row is exactly how an ASCII logger and
-/// Octave's `save -ascii` name their columns.
-///
-/// Pinned as it is. See #51.
-#[test]
-fn an_ascii_logs_columns_load_but_lose_their_names() {
-    let table = loaded("whitespace-aligned.txt");
-
-    assert_eq!(
-        table.names,
-        ["c2", "c3"],
-        "today a commented header is a comment first and a header never -- the defect this pins"
-    );
-    assert_eq!(table.samples, 21);
-    assert!(close(table.applied_shift, 5.0e-3));
-    assert!(
-        close(table.columns[0][0].1, 3.3),
-        "the numbers themselves are right"
     );
 }
 
@@ -196,100 +130,6 @@ fn every_spelling_of_a_float() {
     );
 }
 
-/// 2 500 samples, which is a capture rather than a literal.
-///
-/// The size matters: it is why `segment_before` is a binary search. A scan would still pass
-/// this test, so what is asserted here is only that the file arrives intact and ordered.
-#[test]
-fn a_capture_of_realistic_length() {
-    let table = loaded("long-capture-2500.csv");
-
-    assert_eq!(table.names, ["CH1", "CH2"]);
-    assert_eq!(table.samples, 2500);
-    for column in &table.columns {
-        assert_eq!(column.len(), 2500);
-        assert!(
-            column.windows(2).all(|pair| pair[0].0 <= pair[1].0),
-            "breakpoints stay ordered after the shift"
-        );
-        assert!(column.iter().all(|(_, value)| value.is_finite()));
-    }
-    let (first, last) = span(&table, 0);
-    assert!(close(first, 0.0));
-    assert!(close(last, 10.0e-3), "a 10 ms window, not {last}");
-}
-
-/// The first column is a sample **index**; the time base is in the header's `Start` and
-/// `Increment`, which is where `tstart=`/`tstep=` get it from.
-///
-/// Time is `Start + Increment * x`, and nothing in the data rows says so -- the index column
-/// carries no seconds at all, so the time base is given rather than inferred. Given, the 10 ms
-/// window is a 10 ms window: the same capture as `two-column-trigger-centred.csv`, by a
-/// different route. Without it the file is refused rather than loaded as 20 seconds, which is
-/// `a_sample_index_read_as_seconds_is_refused` below.
-///
-/// The header is no fallback for the *names* either: `X,CH1,CH2,Start,Increment` is five fields
-/// against the data's three, so no preamble line has the data's width and the outputs are `c2`
-/// and `c3`. That is #51's territory, not this one's.
-#[test]
-fn a_sample_index_loads_as_seconds_when_the_headers_time_base_is_given() {
-    let options = LoadOptions {
-        time_base: TimeBase::StartStep {
-            start: -5.0e-3,
-            step: 5.0e-4,
-        },
-        ..LoadOptions::default()
-    };
-    let table = loaded_with("sample-index-start-increment.csv", &options);
-
-    assert_eq!(
-        table.names,
-        ["c2", "c3"],
-        "no preamble line has the data's width"
-    );
-    assert_eq!(table.samples, 21);
-    assert!(
-        close(table.applied_shift, 5.0e-3),
-        "the synthesised base starts at the trigger, and the auto shift moves it to zero: {}",
-        table.applied_shift
-    );
-    let (first, last) = span(&table, 0);
-    assert!(close(first, 0.0));
-    assert!(
-        close(last, 10.0e-3),
-        "a 10 ms window, as the header's Increment says -- not {last} s"
-    );
-    assert!(
-        close(table.columns[0][0].1, 3.3),
-        "and the values are the file's own, untouched"
-    );
-}
-
-/// The index column is discarded, not read: `tstep=` means the time column's values are never
-/// looked at.
-///
-/// Worth its own test because it is what makes the option work on a file whose index column is
-/// not a number this crate can parse -- a `Sequence 0` label, a `#0`, a hexadecimal counter.
-/// Here the index is replaced with junk and the capture still loads identically, `skip=` being
-/// what puts the preamble behind it once the first data row no longer starts with a number.
-#[test]
-fn a_discarded_index_column_need_not_be_numeric() {
-    let text = "X,CH1\nn/a,1.0\nn/a,2.0\nn/a,3.0\n";
-    let options = LoadOptions {
-        skip: Some(1),
-        time_base: TimeBase::StartStep {
-            start: 0.0,
-            step: 1.0e-3,
-        },
-        ..LoadOptions::default()
-    };
-    let table = load_str(text, Path::new("labelled-index.csv"), &options)
-        .expect("the index column's own fields are never read");
-
-    assert_eq!(table.samples, 3);
-    assert_eq!(table.columns[0], [(0.0, 1.0), (1.0e-3, 2.0), (2.0e-3, 3.0)]);
-}
-
 /// A capture that already starts at zero: `TimeShift::Auto` must be a no-op, and must report it.
 #[test]
 fn auto_shift_leaves_a_zero_based_capture_alone() {
@@ -323,62 +163,6 @@ fn two_samples_at_one_instant_are_an_edge_not_an_error() {
     );
     let values: Vec<f64> = table.columns[0].iter().map(|(_, value)| *value).collect();
     assert_eq!(values, [0.0, 0.0, 3.3, 3.3], "and the step between them");
-}
-
-// ---------------------------------------------------------------------------------------------
-// The options, exercised against the corpus rather than against literals
-// ---------------------------------------------------------------------------------------------
-
-/// `cols=` by header name picks one channel out of two.
-#[test]
-fn one_channel_chosen_by_its_name() {
-    let options = LoadOptions {
-        columns: Some(vec![ColumnRef::Name("ch2".into())]),
-        ..LoadOptions::default()
-    };
-    let table = loaded_with("metadata-preamble-two-channels.csv", &options);
-
-    assert_eq!(
-        table.names,
-        ["CH2"],
-        "matched case-insensitively, named as the file spells it"
-    );
-    assert_eq!(table.columns.len(), 1);
-    assert!(
-        table.columns[0][0].1 < 1.0,
-        "CH2 is the response, near zero at the trigger"
-    );
-}
-
-/// `outputs=` renames the channels, which is what makes `ref=` readable for a file with none.
-#[test]
-fn explicit_names_override_the_header() {
-    let options = LoadOptions {
-        names: Some(vec!["vgate".into(), "vcap".into()]),
-        ..LoadOptions::default()
-    };
-    let table = loaded_with("units-row-under-header.csv", &options);
-
-    assert_eq!(
-        table.names,
-        ["vgate", "vcap"],
-        "the way out of the duplicate-Volt defect"
-    );
-}
-
-/// `outputs=` with the wrong count is refused rather than zipped short.
-#[test]
-fn a_name_per_column_or_none() {
-    let options = LoadOptions {
-        names: Some(vec!["only-one".into()]),
-        ..LoadOptions::default()
-    };
-    match load(&fixture("metadata-preamble-two-channels.csv"), &options) {
-        Err(WaveFileError::NameCountMismatch { names, columns, .. }) => {
-            assert_eq!((names, columns), (1, 2));
-        }
-        other => panic!("expected NameCountMismatch, got {other:?}"),
-    }
 }
 
 /// `tshift=none` keeps the instrument's own time base, negative times included.
@@ -417,31 +201,76 @@ fn a_times_ten_probe_and_a_removed_offset() {
     );
 }
 
+// ---------------------------------------------------------------------------------------------
+// The options
+// ---------------------------------------------------------------------------------------------
+
+/// `cols=` by header name picks one channel out of two, matched case-insensitively and named
+/// as the file spells it.
+#[test]
+fn one_channel_chosen_by_its_name() {
+    let table = two_channels(&LoadOptions {
+        columns: Some(vec![ColumnRef::Name("ch2".into())]),
+        ..LoadOptions::default()
+    })
+    .unwrap();
+    assert_eq!(table.names, ["CH2"]);
+    assert_eq!(table.columns.len(), 1);
+    assert_eq!(table.columns[0][0].1, 0.1);
+}
+
+/// `outputs=` renames the channels.
+#[test]
+fn explicit_names_override_the_header() {
+    let table = two_channels(&LoadOptions {
+        names: Some(vec!["vgate".into(), "vcap".into()]),
+        ..LoadOptions::default()
+    })
+    .unwrap();
+    assert_eq!(table.names, ["vgate", "vcap"]);
+}
+
+/// `outputs=` with the wrong count is refused rather than zipped short.
+#[test]
+fn a_name_per_column_or_none() {
+    match two_channels(&LoadOptions {
+        names: Some(vec!["only-one".into()]),
+        ..LoadOptions::default()
+    }) {
+        Err(WaveFileError::NameCountMismatch { names, columns, .. }) => {
+            assert_eq!((names, columns), (1, 2));
+        }
+        other => panic!("expected NameCountMismatch, got {other:?}"),
+    }
+}
+
 /// `time=` can name a column that is not the first one.
 #[test]
 fn the_time_column_can_be_named() {
-    let options = LoadOptions {
-        time: Some(ColumnRef::Name("time".into())),
-        ..LoadOptions::default()
-    };
-    let table = loaded_with("metadata-preamble-two-channels.csv", &options);
-
+    let table = load_str(
+        "CH1,TIME,CH2\n3.3,-1e-3,0.1\n0,1e-3,0.2\n",
+        Path::new("time-in-the-middle.csv"),
+        &LoadOptions {
+            time: ColumnRef::Name("time".into()),
+            ..LoadOptions::default()
+        },
+    )
+    .unwrap();
     assert_eq!(
         table.names,
         ["CH1", "CH2"],
-        "the time column is excluded from the outputs"
+        "the time column is not an output"
     );
-    assert!(close(table.applied_shift, 5.0e-3));
+    assert!(close(table.applied_shift, 1.0e-3));
 }
 
 /// A column that is not there names what is, so the next attempt can be right.
 #[test]
 fn a_missing_column_lists_the_ones_that_exist() {
-    let options = LoadOptions {
+    match two_channels(&LoadOptions {
         columns: Some(vec![ColumnRef::Name("CH3".into())]),
         ..LoadOptions::default()
-    };
-    match load(&fixture("metadata-preamble-two-channels.csv"), &options) {
+    }) {
         Err(error @ WaveFileError::NoSuchColumn { .. }) => {
             let message = error.to_string();
             assert!(message.contains("column 'CH3'"), "{message}");
@@ -454,194 +283,181 @@ fn a_missing_column_lists_the_ones_that_exist() {
     }
 }
 
-/// `skip=` counts the file's own lines, as an editor numbers them -- not "preamble lines".
-///
-/// `skip=1` on a file with two header rows therefore leaves the second one to be read as data,
-/// and the refusal says which line and which field: the semantics are visible in the message
-/// rather than guessed at. `skip=2` is the one that works here, and the header rule already
-/// found the data without being told.
+/// `outputs=` that repeats a name is refused, naming the list as the thing to correct.
 #[test]
-fn an_explicit_skip_counts_lines_as_an_editor_does() {
-    let one = LoadOptions {
-        skip: Some(1),
-        ..LoadOptions::default()
-    };
-    match load(&fixture("units-row-under-header.csv"), &one) {
-        Err(WaveFileError::NotANumber {
-            line,
-            column,
-            field,
-            ..
-        }) => {
-            assert_eq!((line, column), (2, 1), "line 2 is now data, and is not");
-            assert_eq!(field, "second");
-        }
-        other => panic!("expected the units row to be read as data, got {other:?}"),
-    }
-
-    // `skip=2` is the one that works here -- and still needs `outputs=`, because skipping both
-    // header rows leaves the units row as the last preamble line of the data's width, which is
-    // the collision `a_units_row_that_displaces_the_names_is_refused` is about. The two options
-    // are independent: this one is about which lines are data.
-    let two = LoadOptions {
-        skip: Some(2),
-        names: Some(vec!["drive".into(), "vc".into()]),
-        ..LoadOptions::default()
-    };
-    let table = loaded_with("units-row-under-header.csv", &two);
-    assert_eq!(
-        table.samples, 21,
-        "both header rows skipped, every data row read"
-    );
-}
-
-// ---------------------------------------------------------------------------------------------
-// Shapes that are refused, each by name
-// ---------------------------------------------------------------------------------------------
-
-/// A units row sits between the channel names and the data, and **takes their place**.
-///
-/// Both `x-axis,CH1,CH2` and `second,Volt,Volt` are preamble lines of the data's width, so the
-/// header rule picks the last of them and both outputs would be called `Volt`. These are
-/// top-level signal names that a measurement's `ref=` points at, so `ref=Volt` could not say
-/// which channel it meant: the collision is refused, naming both columns and `outputs=`.
-///
-/// The names being *units* rather than channels is the cosmetic half of #49 and is not fixed
-/// here -- preferring the preamble line whose fields are not all unit words is a sniffer, which
-/// the module's own doc argues against. What is fixed is that the capture no longer loads into
-/// something plausible and unusable.
-#[test]
-fn a_units_row_that_displaces_the_names_is_refused() {
-    let error = refused("units-row-under-header.csv");
-    let message = error.to_string();
-    match error {
-        WaveFileError::DuplicateOutputName {
-            name,
-            columns,
-            from_header,
-            ..
-        } => {
-            assert_eq!(name, "Volt");
-            assert_eq!(columns, (2, 3), "both columns, as a user counts them");
-            assert!(from_header, "the header produced it, not outputs=");
-            assert!(message.contains("units row"), "{message}");
-            assert!(message.contains("outputs="), "{message}");
-        }
-        other => panic!("expected DuplicateOutputName, got {other:?}"),
-    }
-}
-
-/// `outputs=` that repeats a name is refused by the same rule, and says so differently.
-///
-/// The collision is about the signals a block registers, not about where the names came from --
-/// so a user who works around the units row by naming both channels `vc` is told, rather than
-/// handed the same unusable block they were trying to avoid.
-#[test]
-fn an_outputs_list_that_repeats_a_name_is_refused_too() {
-    let options = LoadOptions {
+fn an_outputs_list_that_repeats_a_name_is_refused() {
+    match two_channels(&LoadOptions {
         names: Some(vec!["vc".into(), "VC".into()]),
         ..LoadOptions::default()
-    };
-    match load(&fixture("metadata-preamble-two-channels.csv"), &options) {
+    }) {
         Err(error @ WaveFileError::DuplicateOutputName { .. }) => {
             let message = error.to_string();
             assert!(
                 message.contains("outputs= gives that name twice"),
-                "the remedy is the list, not the header: {message}"
+                "{message}"
             );
         }
         other => panic!("expected DuplicateOutputName, got {other:?}"),
     }
 }
 
-/// A sample index read as seconds: the 10 ms capture that would have spanned 20 s.
-///
-/// Refused rather than loaded, because every value in it is plausible, the time column is
-/// monotonic and nothing downstream could tell. The real time base is in the header, where no
-/// reading of the data rows can reach it, so the message names `tstart=`/`tstep=` -- the option
-/// `a_sample_index_loads_as_seconds_when_the_headers_time_base_is_given` exercises.
+// ---------------------------------------------------------------------------------------------
+// Shapes that are not classic CSV: refused, each naming what was found and where
+// ---------------------------------------------------------------------------------------------
+
+/// Every shape the old loader tolerated and this one refuses, with the deviation and the line
+/// it is reported at. Each message must also say what classic CSV is and to convert the file,
+/// since that is the whole of what the user can do about it.
+#[test]
+fn each_shape_that_is_not_classic_csv_is_refused_by_name() {
+    let cases: Vec<(&str, usize, CsvDeviation, &str)> = vec![
+        (
+            "metadata-preamble-two-channels.csv",
+            2,
+            CsvDeviation::TextAfterHeader {
+                first_sample: Some(9),
+            },
+            "lines 2 to 8 are text, not samples",
+        ),
+        (
+            "long-capture-2500.csv",
+            2,
+            CsvDeviation::TextAfterHeader {
+                first_sample: Some(4),
+            },
+            "first sample is at line 4",
+        ),
+        (
+            "units-row-under-header.csv",
+            2,
+            CsvDeviation::TextAfterHeader {
+                first_sample: Some(3),
+            },
+            "line 2 is text, not a sample (a units row",
+        ),
+        (
+            "sample-index-start-increment.csv",
+            2,
+            CsvDeviation::TextAfterHeader {
+                first_sample: Some(3),
+            },
+            "first sample is at line 3",
+        ),
+        (
+            "setup-only.csv",
+            2,
+            CsvDeviation::TextAfterHeader { first_sample: None },
+            "no line after the header begins with a number",
+        ),
+        (
+            "interleaved-metadata-and-data.csv",
+            2,
+            CsvDeviation::TextAfterHeader { first_sample: None },
+            "no line after the header begins with a number",
+        ),
+        (
+            "tab-separated.tsv",
+            1,
+            CsvDeviation::TabSeparated,
+            "it is tab-separated",
+        ),
+        (
+            "whitespace-aligned.txt",
+            1,
+            CsvDeviation::CommentLine,
+            "it has a comment line",
+        ),
+        (
+            "decimal-comma-semicolon.csv",
+            1,
+            CsvDeviation::SemicolonSeparated {
+                decimal_comma: Some((2, "-5,0000000e-03".to_string())),
+            },
+            "semicolon-separated, with decimal commas ('-5,0000000e-03' at line 2)",
+        ),
+    ];
+    for (name, line, found, phrase) in cases {
+        let error = refused(name);
+        assert_eq!(
+            error,
+            WaveFileError::NotClassicCsv {
+                path: fixture(name),
+                line,
+                found,
+            },
+            "{name}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(name), "{name}: names the file: {message}");
+        assert!(
+            message.contains(&format!("line {line}: not classic CSV")),
+            "{name}: and the line: {message}"
+        );
+        assert!(
+            message.contains(phrase),
+            "{name}: and what was found: {message}"
+        );
+        assert!(
+            message.contains(
+                "A capture must be classic CSV: values separated by commas, a decimal point in \
+                 every number, the column names on line 1, and one sample per line after it"
+            ),
+            "{name}: and what classic CSV is: {message}"
+        );
+        assert!(
+            message.ends_with("Convert the file"),
+            "{name}: and what to do: {message}"
+        );
+    }
+}
+
+/// Amplitudes with no time column: the header names one column, which a waveform cannot be.
+/// The message no longer offers `time=none`; it says what the file needs.
+#[test]
+fn values_without_a_time_column() {
+    let error = refused("one-column.csv");
+    assert!(
+        matches!(error, WaveFileError::OneColumn { .. }),
+        "{error:?}"
+    );
+    let message = error.to_string();
+    assert!(
+        message.contains("line 1: the header names one column"),
+        "{message}"
+    );
+    assert!(message.contains("time column in seconds"), "{message}");
+    assert!(!message.contains("time=none"), "{message}");
+    assert!(message.ends_with("Convert the file"), "{message}");
+}
+
+/// A sample index read as seconds is refused, and the message says to convert the column to
+/// seconds: the `tstart=`/`tstep=` it used to name no longer exist.
 #[test]
 fn a_sample_index_read_as_seconds_is_refused() {
-    let error = refused("sample-index-start-increment.csv");
+    let error = load_str(
+        "X,CH1\n0,3.3\n1,0\n2,3.3\n",
+        Path::new("index.csv"),
+        &LoadOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(
+            error,
+            WaveFileError::TimeLooksLikeASampleIndex { samples: 3, .. }
+        ),
+        "{error:?}"
+    );
     let message = error.to_string();
-    match error {
-        WaveFileError::TimeLooksLikeASampleIndex { samples, .. } => {
-            assert_eq!(samples, 21);
-            assert!(
-                message.contains("0 to 20"),
-                "naming the run it saw: {message}"
-            );
-            assert!(message.contains("tstep="), "and the remedy: {message}");
-        }
-        other => panic!("expected TimeLooksLikeASampleIndex, got {other:?}"),
-    }
+    assert!(
+        message.contains("Convert the time column to seconds"),
+        "{message}"
+    );
+    assert!(!message.contains("tstep"), "{message}");
 }
 
-/// The escape hatch for a capture that really is sampled one second apart.
-///
-/// The heuristic cannot tell that file from a sample index -- the two are the same bytes. What
-/// it can do is cost one field to overrule, and `tstart=0 tstep=1` is a *statement* of the same
-/// time base rather than an inference of it, which is the difference that matters.
-#[test]
-fn a_capture_genuinely_one_second_apart_loads_when_it_says_so() {
-    let text = "t,v\n0,1\n1,2\n2,3\n";
-    let options = LoadOptions {
-        time_base: TimeBase::StartStep {
-            start: 0.0,
-            step: 1.0,
-        },
-        ..LoadOptions::default()
-    };
-    let table = load_str(text, Path::new("slow-logger.csv"), &options)
-        .expect("stated outright, a one-second time base is a time base");
-
-    assert_eq!(table.columns[0], [(0.0, 1.0), (1.0, 2.0), (2.0, 3.0)]);
-}
-
-/// A time base given by halves is refused: `tstep=` must be a real sample interval.
-///
-/// Zero, negative and non-finite are all refused up front rather than producing breakpoints
-/// with no total order -- the same hazard the `NotFinite` refusals exist for, reached by a
-/// different door.
-#[test]
-fn a_synthesised_time_base_needs_a_positive_step() {
-    for step in [0.0, -1.0e-3, f64::NAN, f64::INFINITY] {
-        let options = LoadOptions {
-            time_base: TimeBase::StartStep { start: 0.0, step },
-            ..LoadOptions::default()
-        };
-        match load(&fixture("sample-index-start-increment.csv"), &options) {
-            Err(WaveFileError::UnusableTimeBase { .. }) => {}
-            other => panic!("expected UnusableTimeBase for step={step}, got {other:?}"),
-        }
-    }
-}
-
-/// A European-locale export: `;` between fields, `,` inside the numbers.
-///
-/// There is no reading that is right for both this file and a comma-separated one, so it is
-/// named and refused. What matters is *which* refusal: the message must be about the separator,
-/// not "no line begins with a number", which would be true and useless.
-#[test]
-fn a_decimal_comma_is_refused_by_name() {
-    match refused("decimal-comma-semicolon.csv") {
-        WaveFileError::DecimalComma { line, field, .. } => {
-            assert_eq!(line, 2, "the first data row");
-            assert!(field.contains(','), "quoting the field itself: {field}");
-            assert!(
-                WaveFileError::DecimalComma {
-                    path: fixture("decimal-comma-semicolon.csv"),
-                    line,
-                    field,
-                }
-                .to_string()
-                .contains("decimal point"),
-                "and saying what to do about it"
-            );
-        }
-        other => panic!("expected DecimalComma, got {other:?}"),
-    }
-}
+// ---------------------------------------------------------------------------------------------
+// Classic CSV whose content is refused
+// ---------------------------------------------------------------------------------------------
 
 /// A row one field short -- a truncated transfer, or a channel switched off mid-export.
 #[test]
@@ -674,117 +490,6 @@ fn a_time_base_that_restarts_is_refused() {
             );
         }
         other => panic!("expected TimeNotMonotonic, got {other:?}"),
-    }
-}
-
-/// Amplitudes with no time column, which is a real export setting and not a waveform -- until
-/// it is told there is no time column. The refusal names that remedy (#91).
-#[test]
-fn values_without_a_time_column() {
-    let error = refused("one-column.csv");
-    assert!(
-        matches!(error, WaveFileError::OneColumn { .. }),
-        "{error:?}"
-    );
-    let message = error.to_string();
-    assert!(message.contains("time=none"), "{message}");
-    assert!(message.contains("tstep="), "{message}");
-}
-
-/// The same file under `time=none` with a time base: the one column is the output, and the
-/// time is `start + step * row` (#91).
-#[test]
-fn values_without_a_time_column_load_under_a_given_time_base() {
-    let table = loaded_with(
-        "one-column.csv",
-        &LoadOptions {
-            time: None,
-            time_base: TimeBase::StartStep {
-                start: 0.0,
-                step: 1e-3,
-            },
-            ..LoadOptions::default()
-        },
-    );
-    assert_eq!(table.names, vec!["CH1".to_string()]);
-    assert_eq!(table.samples, 11);
-    assert_eq!(table.columns[0][0], (0.0, 3.0818778e-01));
-    assert_eq!(table.columns[0][1].1, 3.0671103e-01);
-    assert!(close(span(&table, 0).1, 10e-3), "{:?}", span(&table, 0));
-}
-
-/// `time=none` with no time base: refused by name rather than given one (#91).
-#[test]
-fn no_time_column_and_no_time_base_is_refused() {
-    let error = load(
-        &fixture("one-column.csv"),
-        &LoadOptions {
-            time: None,
-            ..LoadOptions::default()
-        },
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, WaveFileError::NoTimeBase { .. }),
-        "{error:?}"
-    );
-    assert!(error.to_string().contains("tstep="), "{error}");
-}
-
-/// Under `time=none` a file with several columns makes every one of them an output, the first
-/// included.
-#[test]
-fn no_time_column_makes_every_column_an_output() {
-    let table = load_str(
-        "a,b\n1,10\n2,20\n3,30\n",
-        Path::new("inline.csv"),
-        &LoadOptions {
-            time: None,
-            time_base: TimeBase::StartStep {
-                start: 0.0,
-                step: 0.5,
-            },
-            ..LoadOptions::default()
-        },
-    )
-    .unwrap();
-    assert_eq!(table.names, vec!["a".to_string(), "b".to_string()]);
-    assert_eq!(table.columns[0], vec![(0.0, 1.0), (0.5, 2.0), (1.0, 3.0)]);
-    assert_eq!(
-        table.columns[1],
-        vec![(0.0, 10.0), (0.5, 20.0), (1.0, 30.0)]
-    );
-}
-
-/// A setup file saved where a waveform was meant: keys and words, no numbers anywhere.
-#[test]
-fn a_setup_file_holds_no_waveform() {
-    assert!(matches!(
-        refused("setup-only.csv"),
-        WaveFileError::NoData { .. }
-    ));
-}
-
-/// Metadata in the left columns and the waveform in the right ones, on the same rows.
-///
-/// An older generation of export writes the key and its value into the first fields of the
-/// first few rows and the waveform into the last two fields of *every* row, so a data row's
-/// first field is empty rather than a number. No prefix of the file is preamble, and skipping
-/// by shape cannot find the data.
-///
-/// `NoData` is true and useless here: the file is full of numbers, in columns four and five.
-/// Pinned as it is. See #52.
-#[test]
-fn metadata_beside_the_data_defeats_the_preamble_rule() {
-    match refused("interleaved-metadata-and-data.csv") {
-        error @ WaveFileError::NoData { .. } => assert!(
-            error
-                .to_string()
-                .contains("no line in it begins with a number"),
-            "the message names the absence of data in a file that is mostly data -- \
-             the defect this pins: {error}"
-        ),
-        other => panic!("expected NoData, got {other:?}"),
     }
 }
 

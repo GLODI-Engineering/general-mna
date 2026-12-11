@@ -17,68 +17,65 @@
 //! already implemented and tested. So the file becomes breakpoints here, once, and the existing
 //! evaluation answers every question about what the waveform is between samples.
 //!
-//! # The contract, and the four parts of it that are about real files
+//! # The contract: classic CSV, and nothing else
 //!
-//! A clean two-column CSV is the easy case and not the one that matters. These four decide
-//! whether a capture off an actual instrument loads:
+//! A capture is read only as **classic CSV** (general-mna#149):
 //!
-//! 1. **The preamble is skipped by shape, not by vendor.** Every leading line whose first field
-//!    is not a number is preamble. Tektronix, Keysight, Rigol and Siglent all write a different
-//!    header — a sniffer that had to recognise each of them would be wrong about the fifth.
-//! 2. **The column header becomes the output's name.** The last preamble line with the same
-//!    field count as the data is the header, so a Rigol `X,CH1,CH2` yields outputs `CH1` and
-//!    `CH2` -- and since those are top-level signal names, a measurement reads `ref=CH2`
-//!    instead of `ref=c3`.
-//! 3. **The time base is shifted to zero by default.** A scope export is centred on the
-//!    trigger, so its time column starts negative — commonly at `-5 ms` for a 10 ms window. A
-//!    capture that silently began before `t = 0` would put an entire comparison half a window
-//!    out of phase, and the simulation would look wrong for a reason nowhere on screen. The
-//!    shift is applied and [`WaveTable::applied_shift`] reports it, so the run can say so.
-//! 4. **A time base that is not in the data is given, never inferred.** A whole export family
-//!    writes a sample *index* in the first column and the real time base in the header, as a
-//!    `Start` and an `Increment`. Nothing in the data rows can recover it, so [`TimeBase`]
-//!    takes it: `tstart=`/`tstep=` synthesise the times and discard the index column. A file
-//!    with **no** time column at all, an ADC log printed over a serial link, is the same case
-//!    with nothing to discard: `time=none` ([`LoadOptions::time`] `None`) makes every column a
-//!    value, and `tstep=` is then required, since without it nothing says when any sample was
-//!    taken ([`WaveFileError::NoTimeBase`], #91).
+//! 1. **Values are separated by commas**, and every number is written with a decimal point.
+//! 2. **Line 1 is the column header**: one name per column. The names become the outputs'
+//!    names, so a measurement reads `ref=CH2` rather than `ref=c3`.
+//! 3. **Every line after it is one sample**: the same number of fields as the header, each a
+//!    number. The time column (the first, unless `time=` says otherwise) is in seconds.
 //!
-//! # What is refused rather than guessed
+//! Line endings may be `LF` or `CRLF`, blank lines at the very end are ignored, and a leading
+//! UTF-8 byte-order mark is ignored. Each of these changes the bytes but not the format.
 //!
-//! **Two outputs under one name.** A units row directly above the data (`second,Volt,Volt`) is
-//! a preamble line of the data's own width, so rule 2 picks it and both channels are called
-//! `Volt`. These are top-level signal names, and a `ref=Volt` cannot say which channel it
-//! means, so the collision is refused and `outputs=` named — see
-//! [`WaveFileError::DuplicateOutputName`]. The alternative, preferring the last preamble line
-//! whose fields are not all unit words, is a sniffer by another name and rule 1's argument
-//! applies to it.
+//! Anything else is refused, never guessed at. The refusal ([`WaveFileError::NotClassicCsv`])
+//! says what classic CSV is, names what was found and on which line ([`CsvDeviation`]: a
+//! semicolon, tab or whitespace separator, a decimal comma, a missing header line, text such as
+//! an instrument's metadata preamble or a units row between the header and the first sample, a
+//! blank or comment line), and tells the user to convert the file. An earlier version of this
+//! loader detected separators and skipped preambles by their shape. It was replaced because
+//! every shape it tolerated was an option, a document and a way to load a file wrongly, and
+//! converting a file once is cheaper than all three.
 //!
-//! **A time column that is a sample index.** A first column of consecutive integers from zero
-//! read as seconds spreads a 10 ms capture over 20 s, with every value plausible, the column
-//! monotonic and nothing to notice — so it is refused by name, pointing at the `tstart=`/`tstep=`
-//! of rule 4. `looks_like_a_sample_index` states what that costs when it is wrong.
+//! **The time base is shifted to zero by default.** A scope export is centred on the trigger,
+//! so its time column starts negative, commonly at `-5 ms` for a 10 ms window. A capture that
+//! silently began before `t = 0` would put an entire comparison half a window out of phase. The
+//! shift is applied and [`WaveTable::applied_shift`] reports it, so the run can say so.
 //!
-//! A **decimal comma**. `0,001;1,23` is a real European-locale export, and the same bytes with
-//! a comma delimiter are four fields instead of two. There is no reading that is right for both
-//! files, so this one is named and refused with what to do about it.
+//! # What is refused in a file that is classic CSV
 //!
-//! A **non-finite sample**. `nan`, `inf` and `-inf` all parse, because Rust's own float parser
+//! **A time column that is a sample index.** A time column of consecutive integers from zero,
+//! read as seconds, spreads a 10 ms capture over 20 s. Every value is plausible, the column is
+//! monotonic and there is nothing to notice. So it is refused by name, and the message says to
+//! convert the column to seconds. `looks_like_a_sample_index` states what that costs when it is
+//! wrong.
+//!
+//! **Two outputs under one name.** Output names are top-level signal names, so a `ref=` naming
+//! the pair could not say which channel it meant ([`WaveFileError::DuplicateOutputName`]).
+//!
+//! **A non-finite sample.** `nan`, `inf` and `-inf` all parse, because Rust's own float parser
 //! accepts them, and none of them is a thing a real signal does. A NaN value would become a
-//! breakpoint and take the rest of the run with it; a NaN *timestamp* would pass the
+//! breakpoint and take the rest of the run with it. A NaN *timestamp* would pass the
 //! monotonicity check below, since `time < previous` is false when either side is NaN, and leave
 //! the breakpoint list with no total order for its binary search to rely on. Both are refused at
 //! the field, naming the line and the column.
 //!
-//! Everything else that goes wrong — a ragged row, a non-numeric field, a time column that goes
-//! backwards, a file with one column — names the file, the line and the problem. A one-column
-//! file's refusal also names `time=none` with `tstep=`, the way it loads if that column is the
-//! values.
+//! **A ragged row, a non-numeric field, a time column that goes backwards, a file with one
+//! column.** Each names the file, the line and the problem.
 
 use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::expression::parse_spice_number_allowing_non_finite;
+
+/// What every format refusal tells the user the file has to be. One sentence, used by every
+/// such message, so the contract is stated identically wherever a file is refused.
+const CLASSIC_CSV: &str = "A capture must be classic CSV: values separated by commas, a decimal \
+                           point in every number, the column names on line 1, and one sample \
+                           per line after it, with no other lines";
 
 /// Which column, by position or by the name its header gave it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,56 +107,15 @@ pub enum TimeShift {
     By(f64),
 }
 
-/// Where a capture's sample times come from.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum TimeBase {
-    /// The time column, read as seconds. The default, and what every capture that carries its
-    /// own time base wants.
-    Column,
-    /// Synthesised as `start + step * row`, in seconds — whatever the time column holds is
-    /// discarded.
-    ///
-    /// This is for the export family that puts a sample **index** in the first column and the
-    /// real time base in the header, as a `Start` and an `Increment`: `X,CH1,CH2,Start,Increment`
-    /// over `Sequence,Volt,Volt,-5.0e-03,5.0e-04`. The time base is nowhere in the data rows, so
-    /// no reading of them can recover it — it has to be given.
-    ///
-    /// The time column is still *selected* (and so still excluded from the outputs) under
-    /// [`LoadOptions::time`]; it is only its values that go unread, so an index column of text
-    /// rather than numbers is no obstacle once `skip=` has put the preamble behind it.
-    /// [`TimeShift`] then applies to the synthesised times exactly as it does to a file's own,
-    /// so a `start` of `-5 ms` still arrives at `t = 0` under [`TimeShift::Auto`].
-    StartStep {
-        /// The first sample's time, in seconds — the export's `Start`. Commonly negative, a
-        /// scope export being centred on its trigger.
-        start: f64,
-        /// Seconds between samples — the export's `Increment`. Must be finite and strictly
-        /// positive; see [`WaveFileError::UnusableTimeBase`].
-        step: f64,
-    },
-}
-
 /// How a column's samples are read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadOptions {
-    /// Which column holds time. Defaults to the first.
-    ///
-    /// `None` says the file has **no** time column (#91): every column is a value, and the time
-    /// base comes entirely from [`TimeBase::StartStep`]. For a file of pure amplitudes, which is
-    /// what an ADC log printed over a serial link looks like. Without a `StartStep` there is no
-    /// time base at all, and the load is refused with [`WaveFileError::NoTimeBase`] rather than
-    /// given an invented one.
-    pub time: Option<ColumnRef>,
-    /// Where the sample times come from — see [`TimeBase`].
-    pub time_base: TimeBase,
+    /// Which column holds time, in seconds. Defaults to the first.
+    pub time: ColumnRef,
     /// Which columns become outputs, in order. `None` means every column but the time column.
     pub columns: Option<Vec<ColumnRef>>,
     /// Output names, overriding the header's. Must match the column count when given.
     pub names: Option<Vec<String>>,
-    /// Preamble lines to drop. `None` detects them by shape.
-    pub skip: Option<usize>,
-    /// Field separator. `None` detects it.
-    pub delimiter: Option<char>,
     /// What to do with the capture's own time base — see [`TimeShift`].
     pub time_shift: TimeShift,
     /// Applied to every value as `scale * v + offset` — a ×10 probe, or a removed DC offset.
@@ -171,12 +127,9 @@ pub struct LoadOptions {
 impl Default for LoadOptions {
     fn default() -> Self {
         LoadOptions {
-            time: Some(ColumnRef::Index(0)),
-            time_base: TimeBase::Column,
+            time: ColumnRef::Index(0),
             columns: None,
             names: None,
-            skip: None,
-            delimiter: None,
             time_shift: TimeShift::Auto,
             scale: 1.0,
             offset: 0.0,
@@ -201,6 +154,80 @@ pub struct WaveTable {
     pub samples: usize,
 }
 
+/// How a file departs from classic CSV — what [`WaveFileError::NotClassicCsv`] found.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CsvDeviation {
+    /// Line 1 separates its fields with semicolons: what an instrument set to a European locale
+    /// writes. `decimal_comma` is the first number in the file written with a decimal comma, as
+    /// `(line, field)`, when there is one, since that is the usual reason for the semicolon.
+    SemicolonSeparated {
+        /// The first decimal-comma number, with its line.
+        decimal_comma: Option<(usize, String)>,
+    },
+    /// Line 1 separates its fields with tabs.
+    TabSeparated,
+    /// Line 1 separates its fields with spaces: aligned columns, as a logger or a serial print
+    /// writes them.
+    WhitespaceSeparated,
+    /// Line 1 is a sample, not a header: the file has no column names.
+    NoHeader,
+    /// The line after the header is text rather than a sample: an instrument's metadata
+    /// preamble, a units row, or a second header. `first_sample` is the first line that does
+    /// begin with a number, when one does.
+    TextAfterHeader {
+        /// The first line that begins with a number, if any.
+        first_sample: Option<usize>,
+    },
+    /// A blank line before the end of the file.
+    BlankLine,
+    /// A comment line (`#` or `%`), which CSV does not have.
+    CommentLine,
+}
+
+impl fmt::Display for CsvDeviation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CsvDeviation::SemicolonSeparated { decimal_comma } => {
+                write!(f, "it is semicolon-separated")?;
+                if let Some((line, field)) = decimal_comma {
+                    write!(f, ", with decimal commas ('{field}' at line {line})")?;
+                }
+                Ok(())
+            }
+            CsvDeviation::TabSeparated => write!(f, "it is tab-separated"),
+            CsvDeviation::WhitespaceSeparated => {
+                write!(f, "it is separated by spaces, not commas")
+            }
+            CsvDeviation::NoHeader => write!(
+                f,
+                "line 1 is a sample, not a header -- the file has no column names"
+            ),
+            CsvDeviation::TextAfterHeader {
+                first_sample: Some(3),
+            } => write!(
+                f,
+                "line 2 is text, not a sample (a units row or a second header), and the first \
+                 sample is at line 3"
+            ),
+            CsvDeviation::TextAfterHeader {
+                first_sample: Some(first),
+            } => write!(
+                f,
+                "lines 2 to {} are text, not samples (a metadata preamble, a units row or a \
+                 second header), and the first sample is at line {first}",
+                first - 1
+            ),
+            CsvDeviation::TextAfterHeader { first_sample: None } => write!(
+                f,
+                "line 2 is text, not a sample, and no line after the header begins with a \
+                 number"
+            ),
+            CsvDeviation::BlankLine => write!(f, "it has a blank line before its last sample"),
+            CsvDeviation::CommentLine => write!(f, "it has a comment line"),
+        }
+    }
+}
+
 /// Why a capture could not be read. Every variant names the file, and every variant that can
 /// name a line does.
 #[derive(Debug, Clone, PartialEq)]
@@ -212,18 +239,27 @@ pub enum WaveFileError {
         /// The operating system's own account.
         reason: String,
     },
-    /// No line in the file begins with a number.
+    /// The file is not classic CSV — see the module doc's contract and [`CsvDeviation`].
+    NotClassicCsv {
+        /// The file.
+        path: PathBuf,
+        /// The line the deviation was found on, counted as an editor counts them.
+        line: usize,
+        /// What was found there.
+        found: CsvDeviation,
+    },
+    /// The file is empty, or holds a header and no sample.
     NoData {
-        /// The file that holds no numbers.
+        /// The file.
         path: PathBuf,
     },
-    /// A row has a different field count from the first data row.
+    /// A row has a different field count from the header.
     RaggedRow {
         /// The file.
         path: PathBuf,
         /// The offending line, counted as an editor counts them.
         line: usize,
-        /// Fields in the first data row.
+        /// Fields in the header.
         expected: usize,
         /// Fields in this row.
         found: usize,
@@ -250,15 +286,6 @@ pub enum WaveFileError {
         /// The field itself, so the message can quote it.
         field: String,
     },
-    /// A number written with a decimal comma — see the module doc.
-    DecimalComma {
-        /// The file.
-        path: PathBuf,
-        /// The line it is on.
-        line: usize,
-        /// The field itself.
-        field: String,
-    },
     /// Time went backwards between two rows.
     TimeNotMonotonic {
         /// The file.
@@ -270,15 +297,8 @@ pub enum WaveFileError {
         /// The time on this one.
         found: f64,
     },
-    /// Fewer than two columns, so there is a time column and nothing to read.
+    /// The header has one column, so there is a time column and nothing to read.
     OneColumn {
-        /// The file.
-        path: PathBuf,
-    },
-    /// [`LoadOptions::time`] is `None`, so the file has no time column, and no
-    /// [`TimeBase::StartStep`] was given to stand in for one (#91). Nothing says when any
-    /// sample was taken, and a time base made up here would be a guess.
-    NoTimeBase {
         /// The file.
         path: PathBuf,
     },
@@ -290,7 +310,7 @@ pub enum WaveFileError {
         column: ColumnRef,
         /// How many columns the file has.
         available: usize,
-        /// The names it does have, where it has a header.
+        /// The names the header gives them.
         names: Vec<String>,
     },
     /// `outputs=` named a different number of outputs than there are columns.
@@ -307,9 +327,8 @@ pub enum WaveFileError {
     /// These are top-level signal names — `names[0]` aliases the block's own name and the rest
     /// stand on their own — so a measurement points at one with `ref=`. Two outputs under one
     /// name make that `ref=` unanswerable, and a block that registers two signals under one
-    /// name is broken whatever produced it: a units row that displaced the channel names, a
-    /// capture with two channels genuinely headed the same, or an `outputs=` list that repeats
-    /// itself.
+    /// name is broken whatever produced it: a header naming two channels the same, or an
+    /// `outputs=` list that repeats itself.
     DuplicateOutputName {
         /// The file.
         path: PathBuf,
@@ -318,7 +337,7 @@ pub enum WaveFileError {
         /// The one-based columns of the file that both claimed it.
         columns: (usize, usize),
         /// Whether the names came from the file's header (`true`) or from `outputs=` (`false`).
-        /// The remedy differs: a header needs overriding, an `outputs=` list needs correcting.
+        /// The remedy differs: a header needs renaming, an `outputs=` list needs correcting.
         from_header: bool,
     },
     /// The time column is a run of consecutive integers from zero — a sample index, not
@@ -330,15 +349,6 @@ pub enum WaveFileError {
         /// otherwise have spanned.
         samples: usize,
     },
-    /// A synthesised time base ([`TimeBase::StartStep`]) whose numbers cannot make one.
-    UnusableTimeBase {
-        /// The file.
-        path: PathBuf,
-        /// The `start` given.
-        start: f64,
-        /// The `step` given.
-        step: f64,
-    },
 }
 
 impl fmt::Display for WaveFileError {
@@ -347,9 +357,16 @@ impl fmt::Display for WaveFileError {
             WaveFileError::Unreadable { path, reason } => {
                 write!(f, "cannot read '{}': {reason}", path.display())
             }
+            WaveFileError::NotClassicCsv { path, line, found } => write!(
+                f,
+                "'{}' line {line}: not classic CSV: {found}. {CLASSIC_CSV}. Convert the \
+                 file",
+                path.display()
+            ),
             WaveFileError::NoData { path } => write!(
                 f,
-                "'{}' has no data: no line in it begins with a number",
+                "'{}' holds no samples: nothing follows its header line. {CLASSIC_CSV}. \
+                 Convert the file",
                 path.display()
             ),
             WaveFileError::RaggedRow {
@@ -359,8 +376,20 @@ impl fmt::Display for WaveFileError {
                 found,
             } => write!(
                 f,
-                "'{}' line {line}: {found} fields, but the first data row has {expected} -- \
-                 every row must have the same number",
+                "'{}' line {line}: {found} fields, but the header on line 1 has {expected} -- \
+                 every sample must have one field per column. {CLASSIC_CSV}. Convert the \
+                 file",
+                path.display()
+            ),
+            WaveFileError::NotANumber {
+                path,
+                line,
+                column,
+                field,
+            } if field.is_empty() => write!(
+                f,
+                "'{}' line {line} column {column} is empty, and every field of a sample has to \
+                 be a number. {CLASSIC_CSV}. Convert the file",
                 path.display()
             ),
             WaveFileError::NotANumber {
@@ -370,7 +399,8 @@ impl fmt::Display for WaveFileError {
                 field,
             } => write!(
                 f,
-                "'{}' line {line} column {column}: '{field}' is not a number",
+                "'{}' line {line} column {column}: '{field}' is not a number. The \
+                 {CLASSIC_CSV}. Convert the file",
                 path.display()
             ),
             WaveFileError::NotFinite {
@@ -384,14 +414,6 @@ impl fmt::Display for WaveFileError {
                  -- a capture records a real signal, and no sample of one is nan or inf. An \
                  overrange or dropped sample has to be removed or replaced before the file can \
                  drive a simulation",
-                path.display()
-            ),
-            WaveFileError::DecimalComma { path, line, field } => write!(
-                f,
-                "'{}' line {line}: '{field}' looks like a number written with a decimal comma. \
-                 This file cannot be read either way -- with a comma separator those are two \
-                 fields, without one they are a single number -- so re-export it with a \
-                 decimal point",
                 path.display()
             ),
             WaveFileError::TimeNotMonotonic {
@@ -408,17 +430,8 @@ impl fmt::Display for WaveFileError {
             ),
             WaveFileError::OneColumn { path } => write!(
                 f,
-                "'{}' has one column: a waveform needs a time column and at least one value \
-                 column -- if that column is the values and the file has no time at all, give \
-                 time=none with tstep= (the seconds between samples) and, if the first sample \
-                 is not at 0, tstart=",
-                path.display()
-            ),
-            WaveFileError::NoTimeBase { path } => write!(
-                f,
-                "'{}': time=none says the file has no time column, so its time base has to be \
-                 given -- add tstep= (the seconds between samples) and, if the first sample is \
-                 not at 0, tstart=",
+                "'{}' line 1: the header names one column, and a waveform needs a time column \
+                 in seconds and at least one value column. {CLASSIC_CSV}. Convert the file",
                 path.display()
             ),
             WaveFileError::NoSuchColumn {
@@ -464,9 +477,9 @@ impl fmt::Display for WaveFileError {
                 if *from_header {
                     write!(
                         f,
-                        " -- a units row directly above the data takes the place of the channel \
-                         names, which is the usual cause; outputs=<n1,n2,...> names the outputs \
-                         itself and overrides the header"
+                        " -- rename one of them on the header line, or give \
+                         outputs=<n1,n2,...>, which names the outputs itself and overrides the \
+                         header"
                     )
                 } else {
                     write!(
@@ -479,21 +492,13 @@ impl fmt::Display for WaveFileError {
             WaveFileError::TimeLooksLikeASampleIndex { path, samples } => write!(
                 f,
                 "'{}' has a time column of consecutive integers from zero, 0 to {last}: that is \
-                 a sample index, not a time in seconds, and reading it as seconds stretches the \
-                 capture over {last} s. An export of this shape carries its real time base in \
-                 the header, as a Start and an Increment -- give those as tstart= and tstep= \
-                 and the index column is discarded. A capture that really is sampled one second \
-                 apart loads under tstart=0 tstep=1",
+                 a sample index, not a time in seconds, and reading it as seconds would stretch \
+                 the capture over {last} s. Convert the time column to seconds (each index \
+                 times the sample interval) and load the file again. A capture really sampled \
+                 one second apart can number its time column from 1 instead: tshift=auto still \
+                 starts it at t = 0",
                 path.display(),
                 last = samples.saturating_sub(1)
-            ),
-            WaveFileError::UnusableTimeBase { path, start, step } => write!(
-                f,
-                "'{}': a synthesised time base needs a finite start and a finite, strictly \
-                 positive step, and got start={start}, step={step} -- tstep= is the seconds \
-                 between samples (the export's own Increment), which no capture has as zero or \
-                 negative",
-                path.display()
             ),
         }
     }
@@ -522,74 +527,89 @@ pub fn load_str(
     path: &Path,
     options: &LoadOptions,
 ) -> Result<WaveTable, WaveFileError> {
-    let lines: Vec<(usize, &str)> = text
+    let not_classic = |line: usize, found: CsvDeviation| WaveFileError::NotClassicCsv {
+        path: path.to_path_buf(),
+        line,
+        found,
+    };
+
+    // A byte-order mark is an encoding marker a spreadsheet's "CSV UTF-8" export writes, not a
+    // different format; left in, it would become part of the first column's name.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    // `lines` takes `LF` and `CRLF` alike. Blank lines at the very end are what a file whose
+    // last line ends in a newline (or two) looks like, and are not a departure from the format.
+    let mut lines: Vec<(usize, &str)> = text
         .lines()
         .enumerate()
         .map(|(index, line)| (index + 1, line))
-        .filter(|(_, line)| !is_blank_or_comment(line))
         .collect();
-
-    // The delimiter has to be settled first: whether a line "starts with a number" cannot be
-    // answered without knowing where its first field ends. `0,0` is one field of nonsense under
-    // a whitespace split and two numbers under a comma.
-    let delimiter = match options.delimiter {
-        Some(delimiter) => Some(delimiter),
-        None => detect_delimiter(&lines),
+    while lines.last().is_some_and(|(_, line)| line.trim().is_empty()) {
+        lines.pop();
+    }
+    let Some(&(_, header_line)) = lines.first() else {
+        return Err(WaveFileError::NoData {
+            path: path.to_path_buf(),
+        });
     };
 
-    // Where the numbers start. An explicit `skip=` counts lines of the file as the user sees
-    // them, blank and commented ones included, so it matches what an editor shows.
-    let first_data = match options.skip {
-        Some(skip) => lines
-            .iter()
-            .position(|(number, _)| *number > skip)
-            .ok_or_else(|| WaveFileError::NoData {
+    // Line 1: the header, comma-separated. What it is instead, when it is not, is named.
+    if let Some(found) = line_shape(header_line) {
+        return Err(not_classic(1, found));
+    }
+    if !header_line.contains(',') {
+        return Err(match separator_instead_of_comma(header_line, &lines) {
+            Some(found) => not_classic(1, found),
+            None => WaveFileError::OneColumn {
                 path: path.to_path_buf(),
-            })?,
-        None => lines
-            .iter()
-            .position(|(_, line)| starts_with_a_number(line, delimiter))
-            .ok_or_else(|| WaveFileError::NoData {
-                path: path.to_path_buf(),
-            })?,
-    };
+            },
+        });
+    }
+    let raw_header: Vec<&str> = split(header_line).collect();
+    if raw_header
+        .first()
+        .is_some_and(|field| parse_spice_number_allowing_non_finite(field).is_some())
+    {
+        return Err(not_classic(1, CsvDeviation::NoHeader));
+    }
+    let width = raw_header.len();
+    let header: Vec<String> = raw_header.iter().map(|field| sanitise(field)).collect();
 
-    if options.time.is_none() && matches!(options.time_base, TimeBase::Column) {
-        return Err(WaveFileError::NoTimeBase {
+    let samples = &lines[1..];
+    if samples.is_empty() {
+        return Err(WaveFileError::NoData {
             path: path.to_path_buf(),
         });
     }
 
-    let width = split(lines[first_data].1, delimiter).count();
-    if width < 2 && options.time.is_some() {
-        return Err(WaveFileError::OneColumn {
-            path: path.to_path_buf(),
-        });
+    // The file's shape is settled before any option is applied to it, so a file that is not
+    // classic CSV is reported as that, rather than as a column or a name count that its
+    // misread header happened not to match.
+    for (row, (number, line)) in samples.iter().enumerate() {
+        if let Some(found) = line_shape(line) {
+            return Err(not_classic(*number, found));
+        }
+        // The line straight after the header is where a preamble, a units row or a second
+        // header shows itself: text where the first sample should be. Named as that, with where
+        // the samples do start, rather than as a field that is "not a number".
+        if row == 0 && !begins_with_a_number(&split(line).collect::<Vec<_>>()) {
+            let first_sample = samples
+                .iter()
+                .find(|(_, later)| begins_with_a_number(&split(later).collect::<Vec<_>>()))
+                .map(|(later, _)| *later);
+            return Err(not_classic(
+                *number,
+                CsvDeviation::TextAfterHeader { first_sample },
+            ));
+        }
     }
 
-    // The header is the last preamble line with the data's own field count. Both orders occur:
-    // a bare `X,CH1,CH2` on its own, and several metadata lines followed by the names.
-    let header: Vec<String> = lines[..first_data]
-        .iter()
-        .rev()
-        .map(|(_, line)| split(line, delimiter).collect::<Vec<_>>())
-        .find(|fields| fields.len() == width)
-        .map(|fields| fields.iter().map(|field| sanitise(field)).collect())
-        .unwrap_or_default();
-
-    let time_index = options
-        .time
-        .as_ref()
-        .map(|column| resolve_column(column, &header, width, path))
-        .transpose()?;
+    let time_index = resolve_column(&options.time, &header, width, path)?;
     let value_indices: Vec<usize> = match &options.columns {
         Some(requested) => requested
             .iter()
             .map(|column| resolve_column(column, &header, width, path))
             .collect::<Result<_, _>>()?,
-        None => (0..width)
-            .filter(|index| Some(*index) != time_index)
-            .collect(),
+        None => (0..width).filter(|index| *index != time_index).collect(),
     };
 
     let names: Vec<String> = match &options.names {
@@ -628,20 +648,10 @@ pub fn load_str(
         });
     }
 
-    if let TimeBase::StartStep { start, step } = options.time_base {
-        if !start.is_finite() || !step.is_finite() || step <= 0.0 {
-            return Err(WaveFileError::UnusableTimeBase {
-                path: path.to_path_buf(),
-                start,
-                step,
-            });
-        }
-    }
-
     let mut times: Vec<f64> = Vec::new();
     let mut values: Vec<Vec<f64>> = vec![Vec::new(); value_indices.len()];
-    for (number, line) in &lines[first_data..] {
-        let fields: Vec<&str> = split(line, delimiter).collect();
+    for (number, line) in samples {
+        let fields: Vec<&str> = split(line).collect();
         if fields.len() != width {
             return Err(WaveFileError::RaggedRow {
                 path: path.to_path_buf(),
@@ -650,16 +660,7 @@ pub fn load_str(
                 found: fields.len(),
             });
         }
-        // With a synthesised time base the time column's own field goes unread: it is an index
-        // being discarded, and what it holds changes nothing. The monotonicity check below
-        // still applies to the synthesised values, and cannot fire on them -- `step` was
-        // refused above unless it is finite and strictly positive.
-        let time = match (options.time_base, time_index) {
-            (TimeBase::Column, Some(time_index)) => number_at(&fields, time_index, *number, path)?,
-            // Refused before the first row: `time=none` needs a `StartStep`.
-            (TimeBase::Column, None) => unreachable!("NoTimeBase is returned above"),
-            (TimeBase::StartStep { start, step }, _) => start + step * times.len() as f64,
-        };
+        let time = number_at(&fields, time_index, *number, path)?;
         if let Some(previous) = times.last() {
             if time < *previous {
                 return Err(WaveFileError::TimeNotMonotonic {
@@ -676,17 +677,11 @@ pub fn load_str(
         }
     }
 
-    if times.is_empty() {
-        return Err(WaveFileError::NoData {
-            path: path.to_path_buf(),
-        });
-    }
-
     // A sample index read as seconds is the silently-wrong load this module exists to prevent:
     // every value plausible, the column monotonic, nothing refused, and a 10 ms capture spanning
-    // 20 s. It is refused here rather than repaired, because the real time base is in the
-    // header and no reading of the data rows can recover it -- `tstart=`/`tstep=` supply it.
-    if matches!(options.time_base, TimeBase::Column) && looks_like_a_sample_index(&times) {
+    // 20 s. It is refused rather than repaired, because nothing in the file says what the
+    // sample interval was.
+    if looks_like_a_sample_index(&times) {
         return Err(WaveFileError::TimeLooksLikeASampleIndex {
             path: path.to_path_buf(),
             samples: times.len(),
@@ -718,6 +713,55 @@ pub fn load_str(
     })
 }
 
+/// A line that cannot be part of classic CSV whatever its fields: a blank line (the trailing
+/// ones were already dropped, so this one is before the last sample) or a comment. `#` is the
+/// near-universal comment and `%` is what the array-language family writes; CSV has neither.
+fn line_shape(line: &str) -> Option<CsvDeviation> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        Some(CsvDeviation::BlankLine)
+    } else if trimmed.starts_with('#') || trimmed.starts_with('%') {
+        Some(CsvDeviation::CommentLine)
+    } else {
+        None
+    }
+}
+
+/// The separator a header line with no comma uses instead, or `None` when it has a single
+/// field and so no separator at all.
+///
+/// For a semicolon file, the first decimal-comma number among the samples is named too: it is
+/// the usual reason for the semicolon (a European-locale export), and the user converting the
+/// file needs to change both.
+fn separator_instead_of_comma(header: &str, lines: &[(usize, &str)]) -> Option<CsvDeviation> {
+    if header.contains(';') {
+        let decimal_comma = lines.iter().skip(1).find_map(|(number, line)| {
+            line.split(';')
+                .map(str::trim)
+                .find(|field| looks_like_a_decimal_comma(field))
+                .map(|field| (*number, field.to_string()))
+        });
+        Some(CsvDeviation::SemicolonSeparated { decimal_comma })
+    } else if header.contains('\t') {
+        Some(CsvDeviation::TabSeparated)
+    } else if header.split_whitespace().count() > 1 {
+        Some(CsvDeviation::WhitespaceSeparated)
+    } else {
+        None
+    }
+}
+
+/// Whether a row's first field is a number: what tells a sample from a line of text.
+fn begins_with_a_number(fields: &[&str]) -> bool {
+    fields
+        .first()
+        .is_some_and(|field| parse_spice_number_allowing_non_finite(field).is_some())
+}
+
+fn split(line: &str) -> impl Iterator<Item = &str> {
+    line.split(',').map(str::trim)
+}
+
 /// The first pair of names that are the same name, as positions in `names`.
 ///
 /// Quadratic in the output count on purpose: a capture has channels, not thousands of them, and
@@ -747,11 +791,11 @@ fn first_repeated_name(names: &[String]) -> Option<(usize, usize)> {
 ///
 /// # What it does when the assumption fails
 ///
-/// It refuses a capture that was right. The remedy is the same option the defect itself needs:
-/// a capture genuinely sampled one second apart loads under `tstart=0 tstep=1`, which states
-/// that time base rather than inferring it, and the refusal's own message says so. Refusing a
-/// correct file that one field reinstates is the cheap error; loading a 10 ms capture as a
-/// 20-second one, with every number plausible and nothing to notice, is the dear one.
+/// It refuses a capture that was right. A capture genuinely sampled one second apart from zero
+/// loads once its time column is numbered from 1 instead, which this rule does not catch, and
+/// `tshift=auto` still starts it at `t = 0`; the refusal's own message says so. Refusing a
+/// correct file that a one-line edit reinstates is the cheap error; loading a 10 ms capture as
+/// a 20-second one, with every number plausible and nothing to notice, is the dear one.
 ///
 /// # Why three samples
 ///
@@ -770,90 +814,6 @@ fn looks_like_a_sample_index(times: &[f64]) -> bool {
             .iter()
             .enumerate()
             .all(|(row, time)| *time == row as f64)
-}
-
-fn is_blank_or_comment(line: &str) -> bool {
-    let trimmed = line.trim();
-    // `#` is the near-universal comment; `%` is what Octave and the array-language family
-    // write, and a capture exported from one of those is a file this is meant to read.
-    trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('%')
-}
-
-fn starts_with_a_number(line: &str, delimiter: Option<char>) -> bool {
-    split(line, delimiter)
-        .next()
-        .map(|field| {
-            // A decimal comma counts as data here even though it will be refused two steps
-            // later. Treating it as preamble instead would skip every row of the file and
-            // report "no line in it begins with a number", which is true and useless -- the
-            // user needs to be told about the separator, not about the absence of data.
-            parse_spice_number_allowing_non_finite(field).is_some()
-                || looks_like_a_decimal_comma(field)
-        })
-        .unwrap_or(false)
-}
-
-/// Comma, semicolon or tab, whichever appears most across the top of the file; `None` means
-/// split on whitespace.
-///
-/// Counted over several lines rather than one, because the first line of a real export is as
-/// likely to be `Record Length,1.0E+3,,` as it is to be the header, and a preamble line written
-/// with spaces in a comma-separated file would otherwise decide it.
-///
-/// A semicolon matters: it is what an instrument set to a European locale writes, and it is the
-/// one case where the delimiter and the decimal separator are not both a comma.
-fn detect_delimiter(lines: &[(usize, &str)]) -> Option<char> {
-    const SAMPLE: usize = 10;
-    let head: Vec<&str> = lines.iter().take(SAMPLE).map(|(_, line)| *line).collect();
-    let count = |candidate: char| -> usize {
-        head.iter()
-            .map(|line| line.matches(candidate).count())
-            .sum()
-    };
-
-    // A European-locale export writes `0,001;1,23`: the comma is inside the numbers and the
-    // semicolon separates them. Counting characters alone picks the comma, which splits the
-    // numbers in half and produces "'000;1' is not a number" -- a message about the wrong
-    // thing. So when a digit-comma-digit appears *and* the file also uses semicolons or tabs,
-    // the comma is not a candidate: a file whose fields are comma-separated does not also
-    // separate them with semicolons.
-    //
-    // The decimal comma is still refused (there is no reading that is right for both files) --
-    // this only makes the refusal name it.
-    let decimal_comma = head.iter().any(|line| has_digit_comma_digit(line));
-    let candidates: &[char] = if decimal_comma && (count(';') > 0 || count('\t') > 0) {
-        &[';', '\t']
-    } else {
-        &[',', ';', '\t']
-    };
-
-    candidates
-        .iter()
-        .copied()
-        .map(|candidate| (candidate, count(candidate)))
-        .filter(|(_, count)| *count > 0)
-        .max_by_key(|(_, count)| *count)
-        .map(|(candidate, _)| candidate)
-}
-
-/// Whether `line` holds a `digit,digit` run — the signature of a decimal comma.
-fn has_digit_comma_digit(line: &str) -> bool {
-    let bytes = line.as_bytes();
-    bytes
-        .iter()
-        .enumerate()
-        .skip(1)
-        .take(bytes.len().saturating_sub(2))
-        .any(|(index, byte)| {
-            *byte == b',' && bytes[index - 1].is_ascii_digit() && bytes[index + 1].is_ascii_digit()
-        })
-}
-
-fn split<'a>(line: &'a str, delimiter: Option<char>) -> Box<dyn Iterator<Item = &'a str> + 'a> {
-    match delimiter {
-        Some(delimiter) => Box::new(line.split(delimiter).map(str::trim)),
-        None => Box::new(line.split_whitespace()),
-    }
 }
 
 /// A column name an output can be addressed by: a netlist name, not arbitrary file text.
@@ -936,16 +896,6 @@ fn number_at(
         }
         return Ok(value);
     }
-    // Before calling it junk: is it a number with the wrong decimal separator? Saying so is the
-    // difference between a user re-exporting the file and a user wondering what is wrong with
-    // their instrument.
-    if looks_like_a_decimal_comma(field) {
-        return Err(WaveFileError::DecimalComma {
-            path: path.to_path_buf(),
-            line,
-            field: field.to_string(),
-        });
-    }
     Err(WaveFileError::NotANumber {
         path: path.to_path_buf(),
         line,
@@ -954,6 +904,8 @@ fn number_at(
     })
 }
 
+/// Whether `field` is a number written with a decimal comma, `0,001` or `-1,5e-3`: what a
+/// semicolon-separated file from a European-locale instrument writes.
 fn looks_like_a_decimal_comma(field: &str) -> bool {
     let body = field.trim().trim_start_matches(['+', '-']);
     match body.split_once(',') {
@@ -1005,23 +957,12 @@ mod tests {
         assert_eq!(table.columns[1], vec![(0.0, 2.0), (1.0, 5.0)]);
     }
 
-    /// A file off a real instrument: several metadata lines, then the names, then the numbers --
-    /// and a time column centred on the trigger, so it starts negative.
-    ///
-    /// This is the test that matters most. A clean CSV is not what anyone will point at this.
+    /// A file off a real instrument, once converted: one header line, then samples, with a
+    /// time column centred on the trigger so it starts negative.
     #[test]
-    fn a_scope_export_loads_preamble_negative_time_and_all() {
-        let text = "\
-Record Length,1.0E+3,,
-Sample Interval,1.0E-6,,
-Trigger Point,5.00000000000E+02,,
-TIME,CH1,CH2
--5.0e-4,0.00,0.01
--4.99e-4,0.08,0.02
-0.0,4.98,0.03
-5.0e-4,0.01,0.04
-";
-        let table = load_str(text, &here(), &LoadOptions::default()).unwrap();
+    fn a_trigger_centred_capture_is_shifted_to_start_at_zero() {
+        let text = "TIME,CH1,CH2\n-5.0e-4,0.00,0.01\n-4.99e-4,0.08,0.02\n0.0,4.98,0.03\n5.0e-4,0.01,0.04\n";
+        let table = load_text(text).unwrap();
         assert_eq!(table.names, vec!["CH1", "CH2"]);
         // The capture starts at t = 0 and the shift is reported, not silent: a run that quietly
         // began 500 us before zero would put the whole comparison out of phase.
@@ -1029,6 +970,37 @@ TIME,CH1,CH2
         assert_eq!(table.columns[0][0], (0.0, 0.0));
         assert!((table.columns[0][2].0 - 5.0e-4).abs() < 1e-18);
         assert_eq!(table.columns[0][3].0, 1.0e-3);
+    }
+
+    /// The same instrument's file as it comes off the instrument, metadata preamble and all,
+    /// is not classic CSV: refused with where the text is and where the samples start.
+    #[test]
+    fn a_metadata_preamble_is_refused_with_where_the_samples_start() {
+        let text = "\
+Record Length,1.0E+3,,
+Sample Interval,1.0E-6,,
+TIME,CH1,CH2
+-5.0e-4,0.00,0.01
+";
+        let error = load_text(text).unwrap_err();
+        assert_eq!(
+            error,
+            WaveFileError::NotClassicCsv {
+                path: here(),
+                line: 2,
+                found: CsvDeviation::TextAfterHeader {
+                    first_sample: Some(4)
+                },
+            }
+        );
+        let message = error.to_string();
+        assert!(message.contains("lines 2 to 3 are text"), "{message}");
+        assert!(message.contains("first sample is at line 4"), "{message}");
+        assert!(
+            message.contains("classic CSV: values separated by commas"),
+            "{message}"
+        );
+        assert!(message.contains("Convert the file"), "{message}");
     }
 
     /// The pre-trigger time is the file's own, when asked for. Both answers are defensible --
@@ -1077,29 +1049,87 @@ TIME,CH1,CH2
         assert_eq!(table.columns[0], vec![(0.0, 9.5), (1.0, 19.5)]);
     }
 
-    /// Semicolons, tabs and plain whitespace all occur -- a European-locale instrument writes
-    /// the first, and anything printed by a microcontroller over a serial link tends to write
-    /// the last.
+    /// The file's shape is reported before any option is applied to it: with `outputs=` set,
+    /// a preamble file used to be refused for a name count its misread header did not match.
     #[test]
-    fn the_separator_is_detected_not_demanded() {
-        for text in [
-            "t;v\n0;1\n1;2\n",
-            "t\tv\n0\t1\n1\t2\n",
-            "t v\n0 1\n1 2\n",
-            "t   v\n0   1\n1   2\n",
+    fn the_shape_is_reported_before_the_options_are_checked() {
+        let text = "Record Length,2000,,\nSample Interval,1.0E-06,,\nTIME,VIN,VOUT,\n-1e-4,5,0,\n";
+        let error = load_str(
+            text,
+            &here(),
+            &LoadOptions {
+                names: Some(vec!["a".to_string(), "b".to_string()]),
+                columns: Some(vec![ColumnRef::Name("VIN".to_string())]),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            WaveFileError::NotClassicCsv {
+                path: here(),
+                line: 2,
+                found: CsvDeviation::TextAfterHeader {
+                    first_sample: Some(4)
+                },
+            }
+        );
+    }
+
+    /// A semicolon, a tab or aligned spaces is refused, and the message names which: the user
+    /// converting the file needs to know what to change.
+    #[test]
+    fn a_separator_other_than_a_comma_is_named() {
+        for (text, found, named) in [
+            (
+                "t;v\n0;1\n1;2\n",
+                CsvDeviation::SemicolonSeparated {
+                    decimal_comma: None,
+                },
+                "semicolon-separated",
+            ),
+            (
+                "t\tv\n0\t1\n1\t2\n",
+                CsvDeviation::TabSeparated,
+                "tab-separated",
+            ),
+            (
+                "t   v\n0   1\n1   2\n",
+                CsvDeviation::WhitespaceSeparated,
+                "separated by spaces",
+            ),
         ] {
-            let table = load_text(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
-            assert_eq!(table.columns[0], vec![(0.0, 1.0), (1.0, 2.0)], "{text:?}");
+            let error = load_text(text).unwrap_err();
+            assert_eq!(
+                error,
+                WaveFileError::NotClassicCsv {
+                    path: here(),
+                    line: 1,
+                    found,
+                },
+                "{text:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(named), "{message}");
+            assert!(message.contains("line 1"), "{message}");
+            assert!(message.contains("Convert the file"), "{message}");
         }
     }
 
-    /// A header is not required. Without one the outputs are named by position, and the first
-    /// line is data rather than being eaten as names.
+    /// Without a header there are no names, and line 1 is not quietly taken as data either:
+    /// line 1 is always the header, so a file without one is refused.
     #[test]
-    fn a_file_with_no_header_is_data_from_its_first_line() {
-        let table = load_text("0,1\n1,2\n").unwrap();
-        assert_eq!(table.names, vec!["c2"]);
-        assert_eq!(table.columns[0].len(), 2);
+    fn a_file_with_no_header_is_refused() {
+        let error = load_text("0,1\n1,2\n").unwrap_err();
+        assert_eq!(
+            error,
+            WaveFileError::NotClassicCsv {
+                path: here(),
+                line: 1,
+                found: CsvDeviation::NoHeader,
+            }
+        );
+        assert!(error.to_string().contains("no column names"), "{error}");
     }
 
     /// Names a scope writes are not netlist names. `Volt(V)` cannot be written in a `ref=`
@@ -1147,7 +1177,7 @@ TIME,CH1,CH2
             "CH1,CH2,TIME\n1,2,0\n3,4,1\n",
             &here(),
             &LoadOptions {
-                time: Some(ColumnRef::Name("TIME".to_string())),
+                time: ColumnRef::Name("TIME".to_string()),
                 ..Default::default()
             },
         )
@@ -1195,7 +1225,7 @@ TIME,CH1,CH2
         let cases: Vec<(&str, &str)> = vec![
             (
                 "t,v\n0,1\n1\n",
-                "line 3: 1 fields, but the first data row has 2",
+                "line 3: 1 fields, but the header on line 1 has 2",
             ),
             (
                 "t,v\n0,1\n1,oops\n",
@@ -1205,8 +1235,8 @@ TIME,CH1,CH2
                 "t,v\n0,1\n-1,2\n",
                 "line 3: time went backwards, from 0 to -1",
             ),
-            ("just a header\nand another\n", "has no data"),
-            ("v\n1\n2\n", "has one column"),
+            ("t,v\n", "holds no samples"),
+            ("v\n1\n2\n", "line 1: the header names one column"),
         ];
         for (text, expected) in cases {
             let error = load_text(text).unwrap_err().to_string();
@@ -1218,17 +1248,30 @@ TIME,CH1,CH2
         }
     }
 
-    /// A European-locale export is the one failure worth its own message. `0,001;1,23` is four
-    /// fields with a comma separator and two numbers without one, and no single reading is right
-    /// for both files -- so it is named, with what to do about it, rather than guessed at.
+    /// A European-locale export writes semicolons because its numbers carry decimal commas.
+    /// The refusal names both, with the first such number and its line.
     #[test]
-    fn a_decimal_comma_is_named_rather_than_guessed_at() {
-        let error = load_text("t;v\n0,000;1,23\n0,001;2,34\n")
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("decimal comma"), "{error}");
-        assert!(error.contains("re-export"), "{error}");
-        assert!(error.contains("'0,000'"), "{error}");
+    fn a_decimal_comma_is_named_with_the_semicolon() {
+        let error = load_text("t;v\n0,000;1,23\n0,001;2,34\n").unwrap_err();
+        assert_eq!(
+            error,
+            WaveFileError::NotClassicCsv {
+                path: here(),
+                line: 1,
+                found: CsvDeviation::SemicolonSeparated {
+                    decimal_comma: Some((2, "0,000".to_string())),
+                },
+            }
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains("decimal commas ('0,000' at line 2)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("a decimal point in every number"),
+            "{message}"
+        );
     }
 
     /// A missing column says what the file does have. A user who guessed `CH3` on a two-channel
@@ -1250,33 +1293,45 @@ TIME,CH1,CH2
         assert!(error.contains("CH2"), "{error}");
     }
 
-    /// `skip=` counts the file's lines the way an editor numbers them, blank and commented ones
-    /// included -- otherwise a user counting rows in their editor would be off by however many
-    /// this loader had quietly dropped.
+    /// A blank line before the last sample, and a `#` or `%` comment anywhere, are not CSV:
+    /// each is refused at its own line.
     #[test]
-    fn an_explicit_skip_counts_the_lines_a_user_sees() {
-        let text = "a header that starts with 1 number\n\n0,1\n1,2\n";
-        let table = load_str(
-            text,
-            &here(),
-            &LoadOptions {
-                skip: Some(2),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(table.columns[0], vec![(0.0, 1.0), (1.0, 2.0)]);
+    fn a_blank_or_comment_line_is_refused_at_its_line() {
+        for (text, line, found) in [
+            ("t,v\n0,1\n\n1,2\n", 3, CsvDeviation::BlankLine),
+            (
+                "# exported 2026-11-19\nt,v\n0,1\n",
+                1,
+                CsvDeviation::CommentLine,
+            ),
+            ("t,v\n0,1\n% a note\n1,2\n", 3, CsvDeviation::CommentLine),
+        ] {
+            assert_eq!(
+                load_text(text).unwrap_err(),
+                WaveFileError::NotClassicCsv {
+                    path: here(),
+                    line,
+                    found,
+                },
+                "{text:?}"
+            );
+        }
     }
 
-    /// Blank lines and `#`/`%` comments are ignored anywhere, not only at the top: Octave and
-    /// the rest of the array-language family write `%`, and a capture exported from one of them
-    /// is a file this has to read.
+    /// What changes the bytes and not the format loads: `CRLF` line endings, blank lines after
+    /// the last sample, and a UTF-8 byte-order mark.
     #[test]
-    fn blank_lines_and_comments_are_ignored_wherever_they_are() {
-        let table =
-            load_text("# exported 2026-11-19\n\nt,v\n0,1\n\n% a note mid-file\n1,2\n").unwrap();
-        assert_eq!(table.names, vec!["v"]);
-        assert_eq!(table.columns[0], vec![(0.0, 1.0), (1.0, 2.0)]);
+    fn crlf_trailing_blank_lines_and_a_byte_order_mark_load() {
+        for text in [
+            "t,v\r\n0,1\r\n1,2\r\n",
+            "t,v\n0,1\n1,2\n\n\n",
+            "t,v\r\n0,1\r\n1,2\r\n\r\n",
+            "\u{feff}t,v\n0,1\n1,2\n",
+        ] {
+            let table = load_text(text).unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert_eq!(table.names, vec!["v"], "{text:?}");
+            assert_eq!(table.columns[0], vec![(0.0, 1.0), (1.0, 2.0)], "{text:?}");
+        }
     }
 
     /// The netlist's own number grammar, so a hand-written capture reads the way a netlist
@@ -1332,8 +1387,7 @@ TIME,CH1,CH2
     }
 
     /// Two columns headed the same thing cannot both be an output: one `ref=` would have to
-    /// mean both of them. The usual cause is a units row, which the corpus test owns; this is
-    /// the rule itself, on a header that simply repeats.
+    /// mean both of them.
     #[test]
     fn two_outputs_cannot_share_a_name() {
         let error = load_text("t,vc,vc\n0,1,2\n1,3,4\n").unwrap_err();
@@ -1387,32 +1441,9 @@ TIME,CH1,CH2
         assert!(error.to_string().contains("twice"), "{error}");
     }
 
-    /// A time base given as a start and a step, which is the whole of the option: the time
-    /// column's own values are discarded and `start + step * row` takes their place.
-    #[test]
-    fn a_given_time_base_replaces_the_time_column() {
-        let table = load_str(
-            "X,CH1\n0,10\n1,20\n2,30\n",
-            &here(),
-            &LoadOptions {
-                time_base: TimeBase::StartStep {
-                    start: -1.0e-3,
-                    step: 5.0e-4,
-                },
-                time_shift: TimeShift::None,
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            table.columns[0],
-            vec![(-1.0e-3, 10.0), (-5.0e-4, 20.0), (0.0, 30.0)]
-        );
-    }
-
     /// A first column of consecutive integers from zero is a sample index, and reading it as
     /// seconds is the one failure here that nothing downstream could notice -- so it is
-    /// refused, and the refusal names the option that states the real time base.
+    /// refused, and the refusal says to convert the column to seconds.
     #[test]
     fn a_time_column_that_counts_rows_is_refused() {
         let error = load_text("X,CH1\n0,10\n1,20\n2,30\n").unwrap_err();
@@ -1425,7 +1456,11 @@ TIME,CH1,CH2
         );
         let message = error.to_string();
         assert!(message.contains("sample index"), "{message}");
-        assert!(message.contains("tstart=0 tstep=1"), "{message}");
+        assert!(
+            message.contains("Convert the time column to seconds"),
+            "{message}"
+        );
+        assert!(!message.contains("tstep"), "{message}");
     }
 
     /// Where the rule stops. Two rows of `0` then `1` are as much a hand-written two-point
@@ -1444,34 +1479,6 @@ TIME,CH1,CH2
         ] {
             let table = load_text(text).unwrap_or_else(|error| panic!("{text:?}: {error}"));
             assert!(!table.columns[0].is_empty(), "{text:?}");
-        }
-    }
-
-    /// A step of zero, a negative step or a non-finite one cannot be a sample interval, and are
-    /// refused before they can become breakpoints with no total order -- the same hazard the
-    /// `NotFinite` refusals exist for, reached through the options rather than the file.
-    #[test]
-    fn a_given_time_base_needs_a_finite_positive_step() {
-        for (start, step) in [
-            (0.0, 0.0),
-            (0.0, -1.0),
-            (0.0, f64::NAN),
-            (0.0, f64::INFINITY),
-            (f64::NAN, 1.0),
-        ] {
-            let error = load_str(
-                "X,CH1\n0,10\n1,20\n2,30\n",
-                &here(),
-                &LoadOptions {
-                    time_base: TimeBase::StartStep { start, step },
-                    ..Default::default()
-                },
-            )
-            .unwrap_err();
-            assert!(
-                matches!(error, WaveFileError::UnusableTimeBase { .. }),
-                "start={start}, step={step}: {error}"
-            );
         }
     }
 
