@@ -435,8 +435,7 @@ pub enum BlockKind {
     ///
     /// ## Description
     /// Reads a classic CSV file once, at build time, and becomes one output per value column.
-    /// Between
-    /// samples it is exactly [`BlockKind::Pwl`] (`interp=linear`, the default) or
+    /// Between samples it is exactly [`BlockKind::Pwl`] (`interp=linear`, the default) or
     /// [`BlockKind::Pwc`] (`interp=hold`): the file supplies breakpoints and the existing
     /// interpolation answers every question about what the waveform is between them, so a
     /// capture and a hand-written `points=` list of the same numbers are the same waveform.
@@ -480,7 +479,7 @@ pub enum BlockKind {
     ///   removed DC offset.
     ///
     /// ## File format
-    /// **Classic CSV only** (general-mna#149):
+    /// Only classic CSV is read (general-mna#149):
     /// - values separated by commas, with a decimal point in every number;
     /// - line 1 is the column header, one name per column;
     /// - every line after it is one sample, with one field per column.
