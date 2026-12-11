@@ -192,7 +192,9 @@ accessors! {
     /// `values.insert(name, transient_sources[name].value_at(t))` before every
     /// [`MnaSystem::evaluate`] call, exactly the way a PWL diode's `{name}_Ioff` symbol
     /// already has to be supplied per step — see `transient_source`'s own module doc comment.
-    /// Empty for a netlist with no such sources (every existing caller is unaffected).
+    /// A value not supplied is an error naming it, not a 0 V source (#135);
+    /// [`MnaSystem::evaluate_structure`] is the evaluation for a caller that wants only the
+    /// matrices. Empty for a netlist with no such sources (every existing caller is unaffected).
     transient_sources, transient_sources_mut: BTreeMap<String, TransientFunction> => BTreeMap<String, TransientFunction>;
     /// Every `ic=` initial condition declared on a storage element, in netlist order, followed
     /// by every `.IC V(node)=` / `.IC V(n1,n2)=` / `.IC I(inductor)=` assignment, in netlist
