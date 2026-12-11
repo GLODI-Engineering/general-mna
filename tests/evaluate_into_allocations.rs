@@ -121,6 +121,24 @@ fn a_step_the_cache_answers_allocates_nothing() {
         );
         assert_eq!(cache.reuses(), 1, "the step measured was not a cached one");
 
+        // The borrowed form (#117): nothing at all on a hit, on a cache of its own.
+        let mut view_cache = EvaluationCache::new(&system);
+        system.evaluate_cached_view(&step, &mut view_cache).unwrap();
+        let viewed = allocations_of(|| {
+            system.evaluate_cached_view(&step, &mut view_cache).unwrap();
+        });
+        assert_eq!(
+            viewed,
+            0,
+            "a cached view of order {} allocated {viewed} times",
+            system.unknowns().len()
+        );
+        assert_eq!(
+            view_cache.reuses(),
+            1,
+            "the view measured was not a cached one"
+        );
+
         let sources = allocations_of(|| {
             system
                 .evaluate_u_cached_into(&step, &mut cache, &mut u)
