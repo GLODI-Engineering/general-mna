@@ -34,7 +34,7 @@ description: Verify an general-mna element stamp, circuit reduction, converter a
 ## Run the relevant gates
 
 ```bash
-make test
+./scripts/gates.sh
 ```
 
 If notebooks or reports show the model:

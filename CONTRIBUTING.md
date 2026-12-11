@@ -71,25 +71,24 @@ your later contributions too.
 
 ## The gate
 
-Run this before opening a pull request. CI runs the same thing.
+Run this before opening a pull request. CI's "Gates" job runs the same file, so the two cannot
+drift apart (#107, gsim-core#170):
 
 ```sh
-make test
+./scripts/gates.sh
 ```
 
-That builds the Python binding, then runs `cargo fmt -p general-mna -- --check`,
-`cargo clippy --all-targets --features python -- -D warnings`,
-`cargo test --all-targets`, the Python unittest suite, `compileall` and the
-notebook validation (the `test` target in the `Makefile`). CI's
-`rust-python` job runs `make test` itself, not a copy of its commands, so the
-two cannot drift apart (#107). The `rust` job additionally runs clippy, test
-and doc with default features, which `make test` does not.
+`make test` runs it too. Read the script for what it runs: the Python binding build, rustfmt,
+clippy and the tests with default features and with `python`, the doc build, the Python unittest
+suite, `compileall`, the notebook validation, and the repository's own checks.
 
-Two things are the author's and not CI's, and the job's comment says why:
+Two things are the author's and not CI's, and the script's header says why:
 `python/tests/test_pdf_reproducibility.py` is skipped in CI because the runner
 has no TeX install, and `make artifacts` followed by
 `git diff --exit-code -- notebooks artifacts` runs only on a developer machine.
 Run both before pushing a change to equations, bindings, notebooks or reports.
+`scripts/check-skill-copies.sh` fetches gsim-core's files over the network, so it runs in its own
+CI job rather than in the gate.
 
 This crate resolves several sibling repositories as `path` dependencies, so
 a local checkout needs them beside it; CI reproduces that layout explicitly
@@ -99,9 +98,8 @@ Those sibling checkouts are read-only from here, and that is why the
 formatting check is `cargo fmt -p general-mna` rather than `cargo fmt --all`. `--all` follows the
 path dependencies into the siblings' own workspaces: it reports their
 formatting as this repository's failure — including files a colleague is still
-editing — and without `--check` it rewrites them. `--workspace` on CI's clippy,
-test and doc steps means something different and is correct: this workspace
-has exactly one member.
+editing — and without `--check` it rewrites them. `scripts/check-gate-scope.sh` refuses any gate
+invocation of cargo that does not name its scope.
 
 ## Reporting a bug
 
