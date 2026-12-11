@@ -50,7 +50,10 @@ pub use numeric::{
     StateSpaceError, DEFAULT_INITIAL_STATE_TOLERANCE,
 };
 pub use sparse::{SparseMatrix, SparsePattern};
-pub use sparse_factor::{factor_sparse, factor_sparse_in_order, SparseFactored, PIVOT_THRESHOLD};
+pub use sparse_factor::{
+    factor_sparse, factor_sparse_in_order, factor_step, SparseFactored, StepFactor,
+    PIVOT_THRESHOLD, SPARSE_CROSSOVER_ORDER,
+};
 pub use symbolic::{
     faddeev_leverrier, SymbolicStateSpace, SymbolicTransferFunction, TransferFunctionError,
 };

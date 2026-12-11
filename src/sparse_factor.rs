@@ -35,8 +35,8 @@
 //! [`FactorError::NonFinite`] (#110), with the column and row in the system's own numbering.
 //!
 //! Not bit-identical to the dense factor: a different elimination order rounds differently
-//! (GOTCHA-003). No caller is switched here; that, and the guard on the pinned reduction, are
-//! #102's.
+//! (GOTCHA-003). That is why [`factor_step`] uses it only from [`SPARSE_CROSSOVER_ORDER`] on,
+//! and why the state-space reduction never reaches it at all (#102).
 
 use crate::{FactorError, SparseMatrix, SparsePattern};
 
@@ -115,6 +115,84 @@ impl SparseFactored {
             x[self.columns[k]] = sum / self.pivots[k];
         }
         Some(())
+    }
+}
+
+/// The order from which [`factor_step`] factors sparse; below it, dense (#102).
+///
+/// Measured, not guessed: `cargo run --release --example sparse_crossover`, on two families of
+/// assembled decks, one process, median of 7. The sparse factor over the dense one:
+///
+/// | deck | order 12--16 | order 51--52 | order 75--76 | order 99--100 | order 303--304 |
+/// |---|---|---|---|---|---|
+/// | shielded line | 3.3--3.8 | 1.25 | 0.77 | 0.54 | 0.09 |
+/// | ladder (no shield) | 2.8 | 0.93 | 0.60 | 0.45 | 0.08 |
+///
+/// and `three_leg_bridge.cir`, order 12, at 3.30. The ratio falls through 1 between orders 51
+/// and 76 in both families, so 64 keeps every deck below it on the dense path, where the dense
+/// factor wins, and sends every deck from it on to the sparse one, where the sparse factor wins.
+///
+/// The choice is made on the factor, not the substitution. A sparse substitution was faster at
+/// every order measured, from 0.88 of dense at order 7 down to 0.04 at order 304, but a run
+/// refactors on every topology change, and below the crossover that cost is the one a sparse
+/// path would add. Below it, then, nothing changes.
+pub const SPARSE_CROSSOVER_ORDER: usize = 64;
+
+/// A step matrix's factorisation, dense or sparse by its order: see [`factor_step`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepFactor {
+    /// Below [`SPARSE_CROSSOVER_ORDER`]: exactly what [`factor`](crate::factor) returns for
+    /// the dense matrix.
+    Dense(crate::Factored),
+    /// From [`SPARSE_CROSSOVER_ORDER`] on.
+    Sparse(SparseFactored),
+}
+
+impl StepFactor {
+    /// The order of the system.
+    pub fn order(&self) -> usize {
+        match self {
+            StepFactor::Dense(f) => f.order(),
+            StepFactor::Sparse(f) => f.order(),
+        }
+    }
+
+    /// How many entries `L` and `U` hold together.
+    pub fn stored_nonzeros(&self) -> usize {
+        match self {
+            StepFactor::Dense(f) => f.stored_nonzeros(),
+            StepFactor::Sparse(f) => f.stored_nonzeros(),
+        }
+    }
+
+    /// Solves `A·x = b`, or `None` when `b` has the wrong length.
+    pub fn solve(&self, b: &[f64]) -> Option<Vec<f64>> {
+        match self {
+            StepFactor::Dense(f) => f.solve(b),
+            StepFactor::Sparse(f) => f.solve(b),
+        }
+    }
+
+    /// [`solve`](Self::solve) into a caller's buffer, whatever it held.
+    pub fn solve_into(&self, b: &[f64], x: &mut [f64]) -> Option<()> {
+        match self {
+            StepFactor::Dense(f) => f.solve_into(b, x),
+            StepFactor::Sparse(f) => f.solve_into(b, x),
+        }
+    }
+}
+
+/// Factors a transient step matrix, dense below [`SPARSE_CROSSOVER_ORDER`] and sparse from it.
+///
+/// Below the crossover this is [`factor`](crate::factor) on [`SparseMatrix::to_dense`],
+/// which is the dense step matrix bit for bit, so a deck of today's sizes factors and solves
+/// exactly as it did. Only a step matrix is accepted: the state-space reduction works on dense
+/// matrices with its own Gauss-Jordan and has no way to reach this (GOTCHA-003).
+pub fn factor_step(a: &SparseMatrix, tolerance: f64) -> Result<StepFactor, FactorError> {
+    if a.pattern().order() < SPARSE_CROSSOVER_ORDER {
+        crate::factor(&a.to_dense(), tolerance).map(StepFactor::Dense)
+    } else {
+        factor_sparse(a, tolerance).map(StepFactor::Sparse)
     }
 }
 
