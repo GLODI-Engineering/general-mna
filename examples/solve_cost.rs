@@ -20,7 +20,10 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use general_mna::{build_system, factor, EvaluationError, Matrix, SparseMatrix};
+use general_mna::{
+    build_system, factor, factor_sparse, factor_sparse_in_order, EvaluationError, Matrix,
+    SparseMatrix,
+};
 use general_spice_core::Dialect;
 
 /// The pivot tolerance general-simulator's transient loop factors with.
@@ -138,6 +141,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .expect("evaluated above");
     });
 
+    // The sparse LU (#101) on the same A + K/dt, in the natural and the minimum-degree order.
+    // The ordering is computed once (the first `ordering()` call), outside the timed loop, as
+    // a run would pay it once per topology.
+    let step_values: Vec<f64> = sparse_a
+        .values()
+        .iter()
+        .zip(sparse_k.values())
+        .map(|(a, k)| a + k / dt)
+        .collect();
+    let sparse = SparseMatrix::from_values(sparse_a.pattern().clone(), step_values);
+    let ordering_started = std::time::Instant::now();
+    sparse.pattern().ordering();
+    let ordering_ns = ordering_started.elapsed().as_nanos();
+    let natural: Vec<usize> = (0..n).collect();
+    let sparse_natural = factor_sparse_in_order(&sparse, &natural, PIVOT_TOLERANCE)?;
+    let sparse_factored = factor_sparse(&sparse, PIVOT_TOLERANCE)?;
+    let sparse_factor_ns = time(rounds, || {
+        std::hint::black_box(factor_sparse(&sparse, PIVOT_TOLERANCE).expect("factored above"));
+    });
+    let sparse_natural_ns = time(rounds, || {
+        std::hint::black_box(
+            factor_sparse_in_order(&sparse, &natural, PIVOT_TOLERANCE).expect("factored above"),
+        );
+    });
+    let sparse_solve_ns = time(rounds, || {
+        std::hint::black_box(sparse_factored.solve(&rhs).expect("the order matches"));
+    });
+
     println!("deck                      {deck}");
     println!("order                     {n}");
     println!(
@@ -158,5 +189,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("substitute                {solve_ns:.0} ns");
     println!("assemble A, K: dense      {assemble_dense:.0} ns");
     println!("assemble A, K: sparse     {assemble_sparse:.0} ns");
+    println!(
+        "L+U nonzeros, sparse      {} natural order, {} minimum degree",
+        sparse_natural.stored_nonzeros(),
+        sparse_factored.stored_nonzeros()
+    );
+    println!("ordering (once)           {ordering_ns} ns");
+    println!("sparse factor, natural    {sparse_natural_ns:.0} ns");
+    println!("sparse factor, min degree {sparse_factor_ns:.0} ns");
+    println!("sparse substitute         {sparse_solve_ns:.0} ns");
     Ok(())
 }

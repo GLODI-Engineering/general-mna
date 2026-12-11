@@ -30,6 +30,7 @@ mod hierarchy;
 mod matrix;
 mod numeric;
 mod sparse;
+mod sparse_factor;
 mod symbolic;
 mod system;
 mod system_builder;
@@ -49,6 +50,7 @@ pub use numeric::{
     StateSpaceError, DEFAULT_INITIAL_STATE_TOLERANCE,
 };
 pub use sparse::{SparseMatrix, SparsePattern};
+pub use sparse_factor::{factor_sparse, factor_sparse_in_order, SparseFactored, PIVOT_THRESHOLD};
 pub use symbolic::{
     faddeev_leverrier, SymbolicStateSpace, SymbolicTransferFunction, TransferFunctionError,
 };

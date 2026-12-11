@@ -26,7 +26,7 @@
 //! one column holds.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::{EvaluationError, Matrix, MnaSystem};
 
@@ -40,6 +40,9 @@ pub struct SparsePattern {
     rows: Vec<usize>,
     /// The identity and edit count of the system this was built from.
     system: (u64, u64),
+    /// The fill-reducing column order, computed on first use and then shared by every matrix on
+    /// this pattern -- once per topology (#101). See [`SparsePattern::ordering`].
+    ordering: OnceLock<Vec<usize>>,
 }
 
 impl SparsePattern {
@@ -62,6 +65,7 @@ impl SparsePattern {
             column_starts,
             rows,
             system: system.identity(),
+            ordering: OnceLock::new(),
         })
     }
 
@@ -91,6 +95,14 @@ impl SparsePattern {
             .map(|offset| start + offset)
     }
 
+    /// The column elimination order [`factor_sparse`](crate::factor_sparse) uses: minimum
+    /// degree on the pattern of $A + A^T$, computed on the first call and held, so it is paid
+    /// once per topology however many times the values are refactored (#101).
+    pub fn ordering(&self) -> &[usize] {
+        self.ordering
+            .get_or_init(|| crate::sparse_factor::minimum_degree(self))
+    }
+
     /// Whether this was built from `system`, unedited since.
     pub fn is_for(&self, system: &MnaSystem) -> bool {
         self.system == system.identity()
@@ -108,6 +120,20 @@ impl SparseMatrix {
     /// A matrix of zeros on `pattern`.
     pub fn zeros(pattern: Arc<SparsePattern>) -> SparseMatrix {
         let values = vec![0.0; pattern.nonzeros()];
+        SparseMatrix { pattern, values }
+    }
+
+    /// A matrix on `pattern` holding `values`, one per slot.
+    ///
+    /// # Panics
+    ///
+    /// When `values` does not hold exactly one value per slot.
+    pub fn from_values(pattern: Arc<SparsePattern>, values: Vec<f64>) -> SparseMatrix {
+        assert_eq!(
+            values.len(),
+            pattern.nonzeros(),
+            "one value per slot of the pattern"
+        );
         SparseMatrix { pattern, values }
     }
 
@@ -150,6 +176,7 @@ impl Default for SparseMatrix {
                 column_starts: vec![0],
                 rows: Vec::new(),
                 system: (u64::MAX, u64::MAX),
+                ordering: OnceLock::new(),
             }),
             values: Vec::new(),
         }
