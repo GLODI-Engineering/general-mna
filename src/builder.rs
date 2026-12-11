@@ -39,9 +39,9 @@ pub struct BuildOptions {
     /// [`MnaSystem::annotations`] verbatim and never stamped.
     ///
     /// Empty by default, which is exactly today's behaviour: an unregistered `key=value`
-    /// token is still rejected by [`validate_trailing_fields`], with the same message. A
-    /// registered name is accepted on *every* device letter, because the thing being
-    /// annotated is the component, not a particular stamp.
+    /// token is still rejected by `validate_trailing_fields` (private, in `src/builder.rs`),
+    /// with the same message. A registered name is accepted on *every* device letter, because
+    /// the thing being annotated is the component, not a particular stamp.
     ///
     /// Registration rather than a list of known rating names: `i_max` is a current limit to
     /// a converter simulator and would be something else to the next consumer, so a name
@@ -1399,7 +1399,7 @@ pub enum BuildError {
         message: String,
     },
     /// A device card carries a trailing parameter this crate does not recognize. Reported
-    /// rather than silently discarded — see [`validate_trailing_fields`].
+    /// rather than silently discarded — see `validate_trailing_fields` in `src/builder.rs`.
     InvalidElementField {
         /// 1-based physical line the device card was parsed from.
         line: usize,
@@ -1410,7 +1410,7 @@ pub enum BuildError {
     },
     /// A `.param`/`.global_param` assignment this crate cannot start from. Only used where
     /// the value is certainly wrong rather than merely beyond this crate's expression
-    /// support: a value that is not finite (see [`crate::expression::parse_spice_number`]),
+    /// support: a value that is not finite (see `parse_spice_number` in `src/expression.rs`),
     /// which would otherwise reach the matrix through every device that names the parameter.
     InvalidParam {
         /// 1-based physical line of the `.param` statement.
@@ -1430,7 +1430,7 @@ pub enum BuildError {
     /// `V(<node>)`, `V(<node>,<node>)` or `I(<inductor>)`, a node or element the netlist does
     /// not have, ground, or a value that does not parse. Reported rather than dropped, for the
     /// same reason as [`InvalidElementField`](Self::InvalidElementField) — see
-    /// [`dot_ic_condition`].
+    /// `dot_ic_condition` in `src/builder.rs`.
     InvalidInitialConditionDirective {
         /// 1-based physical line of the `.IC` statement.
         line: usize,
