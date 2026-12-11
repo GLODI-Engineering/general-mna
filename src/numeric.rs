@@ -158,7 +158,7 @@ impl MnaSystem {
     ///   which after the first call they do.
     /// - **The symbol table** -- the caller's values canonically keyed, plus every resolved
     ///   `.param` default -- is rebuilt only when the caller's values differ from the previous
-    ///   call's, or this system's `.param` defaults differ from the ones it was built from.
+    ///   call's, or this is not the system, unedited, that it was built for.
     /// - **`B`, `input_values` and `u`** are evaluated into `out`'s buffers in place. `B` is
     ///   still evaluated every step (#93); this changes where it is written, not whether.
     ///
@@ -173,10 +173,11 @@ impl MnaSystem {
     /// cache keeps a copy of the previous call's values and compares every entry, name and bit
     /// pattern, against the ones passed in -- bit pattern rather than `==`, so `-0.0` against
     /// `0.0` is a change, as it is to anything downstream that reads a sign, and `NaN` against
-    /// the same `NaN` is not. It does the same, expression by expression, for the system's
-    /// `.param` defaults, because the symbol table is built from those too and a cache can be
-    /// handed a different system. Either comparison failing rebuilds the table exactly as
-    /// [`evaluate`](Self::evaluate) does.
+    /// the same `NaN` is not. The table is built from the system's `.param` defaults too, and
+    /// a cache can be handed a different system, so the cache also records which system built
+    /// it: its id and edit count, as for `A` and `K` (#118, #122). A different system, or this
+    /// one edited since, is a change even when its defaults are equal. Either check failing
+    /// rebuilds the table exactly as [`evaluate`](Self::evaluate) does.
     ///
     /// The comparison costs one pass over the caller's map. The rebuild it skips is a fresh
     /// `BTreeMap` with one canonicalized `String` per entry, plus a pass over the defaults --
@@ -967,11 +968,19 @@ impl Held {
 }
 
 /// The symbol table the last cached call built, with the two things it was built from, so the
-/// next call can tell by comparing them whether it would build the same one (#94).
+/// next call can tell whether it would build the same one (#94).
 ///
 /// The table is a function of exactly two inputs -- the caller's values map and the system's
-/// `.param` defaults (see [`MnaSystem::environment`]) -- so holding both and comparing both is
+/// `.param` defaults (see [`MnaSystem::environment`]) -- so holding both and checking both is
 /// what makes reuse safe, not a statement from anyone that they did not change.
+///
+/// The values map is compared by content: it is the caller's, and nothing records its edits.
+/// The defaults are not (#122). They belong to the system, which since #118 carries an id no
+/// other system has and an edit count that `parameter_defaults_mut` moves, so "the same defaults
+/// as last time" is answered by the same two integer comparisons
+/// [`Held::was_filled_from`] makes, instead of a walk of every default's expression tree on
+/// every call. A different system, or an edited one, rebuilds the table even when its defaults
+/// happen to be equal: one rebuild per change of system, which is what the matrices cost too.
 #[derive(Debug, Clone, Default)]
 struct EnvironmentMemo {
     held: Option<HeldEnvironment>,
@@ -981,41 +990,42 @@ struct EnvironmentMemo {
 #[derive(Debug, Clone)]
 struct HeldEnvironment {
     values: BTreeMap<String, f64>,
-    defaults: BTreeMap<String, crate::Expression>,
+    /// The identity and edit count of the system whose defaults built `environment`.
+    system: (u64, u64),
     environment: BTreeMap<String, f64>,
 }
 
 impl EnvironmentMemo {
-    /// The symbol table for `system` and `values`: the held one when both inputs compare equal
-    /// to what it was built from, a freshly built one otherwise.
+    /// The symbol table for `system` and `values`: the held one when it was built from this
+    /// system, unedited since, and from a values map equal to `values`; a freshly built one
+    /// otherwise.
     fn refresh(
         &mut self,
         system: &MnaSystem,
         values: &BTreeMap<String, f64>,
     ) -> &BTreeMap<String, f64> {
-        let (same_values, same_defaults) = match &self.held {
+        let identity = system.identity();
+        let (same_values, same_system) = match &self.held {
             Some(held) => (
                 same_value_map(&held.values, values),
-                same_defaults(&held.defaults, &system.parameter_defaults),
+                held.system == identity,
             ),
             None => (false, false),
         };
-        if !(same_values && same_defaults) {
+        if !(same_values && same_system) {
             let environment = system.environment(values);
             match &mut self.held {
                 Some(held) => {
                     if !same_values {
                         overwrite_value_map(&mut held.values, values);
                     }
-                    if !same_defaults {
-                        held.defaults.clone_from(&system.parameter_defaults);
-                    }
+                    held.system = identity;
                     held.environment = environment;
                 }
                 None => {
                     self.held = Some(HeldEnvironment {
                         values: values.clone(),
-                        defaults: system.parameter_defaults.clone(),
+                        system: identity,
                         environment,
                     });
                 }
@@ -1057,40 +1067,6 @@ fn overwrite_value_map(held: &mut BTreeMap<String, f64>, values: &BTreeMap<Strin
         }
     } else {
         held.clone_from(values);
-    }
-}
-
-/// Whether two `.param` default tables are the same expressions, constants compared by bit
-/// pattern for the reason [`same_value_map`] gives.
-fn same_defaults(
-    held: &BTreeMap<String, crate::Expression>,
-    defaults: &BTreeMap<String, crate::Expression>,
-) -> bool {
-    held.len() == defaults.len()
-        && held
-            .iter()
-            .zip(defaults)
-            .all(|((held_name, held_expression), (name, expression))| {
-                held_name == name && same_expression(held_expression, expression)
-            })
-}
-
-fn same_expression(left: &crate::Expression, right: &crate::Expression) -> bool {
-    use crate::Expression::{Add, Constant, Multiply, Reciprocal, Sqrt, Symbol};
-    match (left, right) {
-        (Constant(left), Constant(right)) => left.to_bits() == right.to_bits(),
-        (Symbol(left), Symbol(right)) => left == right,
-        (Add(left), Add(right)) | (Multiply(left), Multiply(right)) => {
-            left.len() == right.len()
-                && left
-                    .iter()
-                    .zip(right)
-                    .all(|(left, right)| same_expression(left, right))
-        }
-        (Reciprocal(left), Reciprocal(right)) | (Sqrt(left), Sqrt(right)) => {
-            same_expression(left, right)
-        }
-        _ => false,
     }
 }
 
@@ -2455,6 +2431,66 @@ mod the_into_forms_agree_with_evaluate_bit_for_bit {
             .unwrap();
         assert_identical(&second.evaluate(&v).unwrap(), &out, "second system");
         assert_eq!(cache.environment_rebuilds(), 2);
+    }
+
+    #[test]
+    fn the_symbol_table_follows_the_system_it_was_built_for() {
+        // #122: the defaults are recognised by the system's identity and edit count, not read.
+        let mut edited = system(".param rload=1k\nV1 in 0 12\nR1 in out 100\nR2 out 0 {rload}");
+        let v = BTreeMap::new();
+        let mut cache = EvaluationCache::new(&edited);
+        let mut out = NumericMnaSystem::default();
+        let mut u = Vec::new();
+
+        // An unedited system is answered from the held table, by both cached forms.
+        edited
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        edited
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        edited
+            .evaluate_u_cached_into(&v, &mut cache, &mut u)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), 1);
+
+        // An edited default rebuilds it, and the new value is what is evaluated.
+        edited
+            .parameter_defaults_mut()
+            .insert("rload".to_string(), crate::Expression::Constant(2000.0));
+        edited
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), 2);
+        assert_identical(&edited.evaluate(&v).unwrap(), &out, "edited system");
+        let rebuilt = cache.environment_rebuilds();
+        edited
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(
+            cache.environment_rebuilds(),
+            rebuilt,
+            "held again after the edit"
+        );
+
+        // A clone is another system, with defaults equal to these: it rebuilds, once.
+        let clone = edited.clone();
+        clone
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        clone
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), rebuilt + 1);
+        assert_identical(&clone.evaluate(&v).unwrap(), &out, "clone");
+
+        // A different system with different defaults rebuilds, and is served its own.
+        let other = system(".param rload=5k\nV1 in 0 12\nR1 in out 100\nR2 out 0 {rload}");
+        other
+            .evaluate_cached_into(&v, &mut cache, &mut out)
+            .unwrap();
+        assert_eq!(cache.environment_rebuilds(), rebuilt + 2);
+        assert_identical(&other.evaluate(&v).unwrap(), &out, "other system");
     }
 
     #[test]
