@@ -145,9 +145,10 @@ jobs:
 
       # Pinned for the same reason as the interpreter: a new SymPy or NumPy release would
       # otherwise turn this job red on a commit that changed nothing here. These are the
-      # versions the gate was last run with locally; raise them deliberately.
+      # versions the gate was last run with locally; raise them deliberately. maturin builds the
+      # Python package's wheel and sdist for check-licences.sh (#130).
       - name: Install the Python test dependencies
-        run: python -m pip install "sympy==1.14.0" "numpy==2.5.1"
+        run: python -m pip install "sympy==1.14.0" "numpy==2.5.1" "maturin==1.15.0"
 
       # What it runs, and what it leaves to other jobs, is in its own header.
       - name: scripts/gates.sh

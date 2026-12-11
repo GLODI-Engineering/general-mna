@@ -11,7 +11,8 @@
 # one of them is resolved as a member. `check-gate-scope.sh` rejects the unscoped forms.
 #
 # Needs the sibling checkouts `../spice-lsp`, `../general-simulator` and
-# `../gs-waveform-measurements` (see Cargo.toml and ci.yml), Python 3 with SymPy and NumPy.
+# `../gs-waveform-measurements` (see Cargo.toml and ci.yml), Python 3 with SymPy and NumPy, and
+# `maturin` (check-licences.sh builds the Python package's wheel and sdist).
 #
 # What does not run here, and why:
 #   - `python/tests/test_pdf_reproducibility.py` runs and SKIPS where `pdflatex` is absent, which
