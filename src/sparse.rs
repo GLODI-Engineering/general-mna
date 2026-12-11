@@ -137,6 +137,76 @@ impl SparseMatrix {
         SparseMatrix { pattern, values }
     }
 
+    /// The cells of `dense` that `pattern` holds, one per slot.
+    ///
+    /// For a caller that holds `A` and `K` dense already, evaluated once and cached, and
+    /// wants the step matrix sparse without evaluating anything again: an `O(nnz)` read.
+    ///
+    /// # Panics
+    ///
+    /// When `dense` is not square of the pattern's order.
+    pub fn gather(pattern: Arc<SparsePattern>, dense: &Matrix<f64>) -> SparseMatrix {
+        let n = pattern.order;
+        assert!(
+            dense.rows() == n && dense.cols() == n,
+            "the dense matrix is not of the pattern's order"
+        );
+        let cells = dense.as_slice();
+        let mut values = vec![0.0; pattern.nonzeros()];
+        for column in 0..n {
+            for (slot, row) in pattern.column(column) {
+                values[slot] = cells[row * n + column];
+            }
+        }
+        SparseMatrix { pattern, values }
+    }
+
+    /// `f(a, k)` slot by slot, for two matrices on one pattern: the step matrices of every
+    /// integration scheme (`a + k / dt`, `a / 2.0 + k / dt`) without the caller touching slots.
+    ///
+    /// # Panics
+    ///
+    /// When `a` and `k` are not on one pattern.
+    pub fn zip_with(
+        a: &SparseMatrix,
+        k: &SparseMatrix,
+        f: impl Fn(f64, f64) -> f64,
+    ) -> SparseMatrix {
+        assert!(
+            Arc::ptr_eq(&a.pattern, &k.pattern),
+            "the two matrices must share one pattern"
+        );
+        SparseMatrix {
+            pattern: Arc::clone(&a.pattern),
+            values: a
+                .values
+                .iter()
+                .zip(&k.values)
+                .map(|(a, k)| f(*a, *k))
+                .collect(),
+        }
+    }
+
+    /// $y = M x$.
+    ///
+    /// Summed column by column, so each row's terms are added in a different order from a
+    /// dense row-by-row product and the last bits can differ (GOTCHA-003).
+    ///
+    /// # Panics
+    ///
+    /// When `x` is not of the pattern's order.
+    pub fn mul_vec(&self, x: &[f64]) -> Vec<f64> {
+        let n = self.pattern.order;
+        assert_eq!(x.len(), n, "x is not of the pattern's order");
+        let mut y = vec![0.0; n];
+        for (column, &x) in x.iter().enumerate() {
+            for (slot, row) in self.pattern.column(column) {
+                y[row] += self.values[slot] * x;
+            }
+        }
+        y
+    }
+
     /// The step matrix $A + K/\Delta t$ a transient step factors, slot by slot.
     ///
     /// Each value is `a + k / dt`, the same expression in the same order as the dense step
@@ -375,6 +445,41 @@ mod tests {
             bits(&a.to_dense()),
             bits(&edited.evaluate(&values(&[])).unwrap().a)
         );
+    }
+
+    /// `gather`, `zip_with` and `mul_vec` against the dense matrices they stand for.
+    #[test]
+    fn gather_zip_and_multiply_agree_with_the_dense_matrices() {
+        let source = std::fs::read_to_string("benches/shielded_line_100.cir").unwrap();
+        let system = build_system(&source, Dialect::Ngspice).unwrap().mna;
+        let dense = system.evaluate(&BTreeMap::new()).unwrap();
+        let pattern = SparsePattern::of(&system);
+        let a = SparseMatrix::gather(Arc::clone(&pattern), &dense.a);
+        let k = SparseMatrix::gather(Arc::clone(&pattern), &dense.k);
+        // The same bits as assembling straight into the pattern.
+        let (mut a2, mut k2) = (SparseMatrix::default(), SparseMatrix::default());
+        system
+            .evaluate_sparse_into(&BTreeMap::new(), &mut a2, &mut k2)
+            .unwrap();
+        assert_eq!(a.values(), a2.values());
+        assert_eq!(k.values(), k2.values());
+        // `zip_with` is the dense expression, cell for cell.
+        let dt = 1e-9;
+        let trap = SparseMatrix::zip_with(&a, &k, |a, k| a / 2.0 + k / dt);
+        let n = system.order();
+        for row in 0..n {
+            for column in 0..n {
+                let expected = dense.a[(row, column)] / 2.0 + dense.k[(row, column)] / dt;
+                assert_eq!(trap.get(row, column).to_bits(), expected.to_bits());
+            }
+        }
+        // `mul_vec` against the dense product, to rounding.
+        let x: Vec<f64> = (0..n).map(|i| (i as f64 * 0.3).sin()).collect();
+        let y = trap.mul_vec(&x);
+        for (row, &got) in y.iter().enumerate() {
+            let expected: f64 = (0..n).map(|c| trap.get(row, c) * x[c]).sum();
+            assert!((got - expected).abs() <= 1e-9 * expected.abs().max(1.0));
+        }
     }
 
     /// A cell only `K` stamps holds `+0.0` in `A`'s values, as the dense path leaves it.
