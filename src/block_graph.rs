@@ -434,7 +434,8 @@ pub enum BlockKind {
     /// **Library:** Sources
     ///
     /// ## Description
-    /// Reads a text table once, at build time, and becomes one output per value column. Between
+    /// Reads a classic CSV file once, at build time, and becomes one output per value column.
+    /// Between
     /// samples it is exactly [`BlockKind::Pwl`] (`interp=linear`, the default) or
     /// [`BlockKind::Pwc`] (`interp=hold`): the file supplies breakpoints and the existing
     /// interpolation answers every question about what the waveform is between them, so a
@@ -454,9 +455,8 @@ pub enum BlockKind {
     /// That makes a header-derived name a claim on the signal namespace, so a capture whose
     /// second column is headed `OUT` claims `OUT`. A clash with a block that already has that
     /// name is a hard error (`DuplicateBlockName`) rather than one silently winning, and
-    /// `outputs=` is how it is resolved. Two columns of one capture claiming the *same* name —
-    /// what a units row above the data does, since `second,Volt,Volt` is a preamble line of the
-    /// data's own width — is refused the same way, by
+    /// `outputs=` is how it is resolved. Two columns of one capture claiming the *same* name are
+    /// refused the same way, by
     /// [`crate::wave_file::WaveFileError::DuplicateOutputName`]: a `ref=` naming the pair could
     /// not say which channel it meant.
     ///
@@ -465,11 +465,9 @@ pub enum BlockKind {
     ///   directory**, not the netlist's directory: the same rule `kind=cscript`'s `lib=` and
     ///   `kind=pyblock`'s `path=` already follow.
     /// - `outputs=<n1,n2,...>` — optional; names the outputs, overriding the file's header.
-    /// - `time=<column>` / `cols=<c1,c2>` — optional; which column is time (default: the
-    ///   first), and which become outputs (default: all the others). Either may be a 1-based
-    ///   position or a name from the header. `time=none` says the file has **no** time column,
-    ///   a file of pure amplitudes such as an ADC log: every column becomes an output, and
-    ///   `tstep=` is required to give the time base.
+    /// - `time=<column>` / `cols=<c1,c2>` — optional; which column is time, in seconds
+    ///   (default: the first), and which become outputs (default: all the others). Either may
+    ///   be a 1-based position or a name from the header.
     /// - `interp=linear|hold` — optional (default `linear`).
     /// - `after=hold|repeat|zero|error` — optional (default `hold`); what the source does past
     ///   the capture's last sample. `error` refuses a run that would outlast the data, which is
@@ -478,35 +476,38 @@ pub enum BlockKind {
     ///   sample's time so the capture starts at `t = 0`). A scope export is centred on its
     ///   trigger and starts negative; a capture that silently began at `t = -5 ms` would put a
     ///   whole comparison half a window out of phase.
-    /// - `tstep=<seconds>` / `tstart=<seconds>` — optional; the capture's time is
-    ///   `tstart + tstep * row` and the time column's own values go unread. For the export
-    ///   family that writes a sample **index** in the first column and the real time base only
-    ///   in the header, as a `Start` and an `Increment`: nothing in the data rows can recover
-    ///   it, so it is given here rather than inferred. `tstep=` turns this on, `tstart=`
-    ///   defaults to 0 beside it, and `tstart=` alone is refused. `tshift=` then applies to the
-    ///   synthesised times exactly as it does to a file's own.
     /// - `scale=` / `offset=` — optional; `scale * v + offset` per value, for a ×10 probe or a
     ///   removed DC offset.
-    /// - `skip=<n>` / `delim=<char>` — optional; override the preamble detection (any leading
-    ///   line whose first field is not a number) and the separator detection.
+    ///
+    /// ## File format
+    /// **Classic CSV only** (general-mna#149):
+    /// - values separated by commas, with a decimal point in every number;
+    /// - line 1 is the column header, one name per column;
+    /// - every line after it is one sample, with one field per column.
+    ///
+    /// `LF` or `CRLF` line endings, blank lines at the very end and a UTF-8 byte-order mark
+    /// are accepted. Nothing else is: a semicolon, tab or space separator, a decimal comma, a
+    /// file with no header line, text between the header and the first sample (an instrument's
+    /// metadata preamble, a units row), and a blank or comment line are each refused. The
+    /// message says what classic CSV is, names what was found and on which line, and says to
+    /// convert the file. The fields `skip=`, `delim=`, `tstart=`, `tstep=` and `time=none`,
+    /// which configured an earlier, tolerant loader, are refused by name.
     ///
     /// ## Errors
-    /// Every refusal names the file and, where there is one, the line: a missing file, a ragged
-    /// row, a non-numeric field, a time column that decreases, a one-column file (naming
-    /// `time=none` with `tstep=`, the way it loads if that column is the values), `time=none`
-    /// without `tstep=`, a column that is not there (listing the ones that are), and a number
-    /// written with a decimal comma —
-    /// which is refused rather than guessed at, because `0,001;1,23` is four fields with a
-    /// comma separator and two numbers without one. Two outputs that would share a name are
-    /// refused too, as is a time column of consecutive integers from zero — a sample index read
-    /// as seconds is a 10 ms capture stretched over 20 s with nothing on screen to show it, and
-    /// `tstep=` is the answer the message names. See [`crate::wave_file::WaveFileError`].
+    /// Every refusal names the file and, where there is one, the line. Beyond the format
+    /// refusals above: a missing file, a ragged row, a non-numeric field, a time column that
+    /// decreases, a one-column header, a column that is not there (listing the ones that
+    /// are), two outputs that would share a name, a non-finite sample (`nan`, `inf`), and a
+    /// time column of consecutive integers from zero. That last one is a sample index read as
+    /// seconds, a 10 ms capture stretched over 20 s with nothing on screen to show it, and the
+    /// message says to convert the column to seconds. See
+    /// [`crate::wave_file::WaveFileError`].
     ///
     /// ## Netlist form
     /// ```text
-    /// NAME kind=filewave path=<file> [outputs=<n1,n2>] [time=<col>|none] [cols=<c1,c2>]
+    /// NAME kind=filewave path=<file> [outputs=<n1,n2>] [time=<col>] [cols=<c1,c2>]
     ///      [interp=linear|hold] [after=hold|repeat|zero|error] [tshift=auto|none|<s>]
-    ///      [tstart=<s>] [tstep=<s>] [scale=<k>] [offset=<v>] [skip=<n>] [delim=<char>]
+    ///      [scale=<k>] [offset=<v>]
     /// ```
     ///
     /// ## Example

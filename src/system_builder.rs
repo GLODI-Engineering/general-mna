@@ -686,23 +686,6 @@ fn parse_matrix_rows(
         .collect()
 }
 
-/// A `delim=` value: a single character, or a word for one that cannot be written literally in
-/// a whitespace-separated netlist field.
-fn parse_delimiter(raw: &str) -> Option<char> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "tab" => return Some('\t'),
-        "space" => return Some(' '),
-        "comma" => return Some(','),
-        "semicolon" => return Some(';'),
-        _ => {}
-    }
-    let mut chars = raw.chars();
-    match (chars.next(), chars.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
-    }
-}
-
 fn build_kind(stmt: &general_spice_core::ast::BlockInstance) -> Result<Kind, String> {
     let name = &stmt.name;
     let line_number = stmt.span.start.saturating_sub(1);
@@ -972,61 +955,46 @@ fn build_kind(stmt: &general_spice_core::ast::BlockInstance) -> Result<Kind, Str
                     }),
                 }
             };
-            // `tstep=` is what turns the synthesised time base on: it is the sample interval,
-            // the one number the file itself does not hold. `tstart=` defaults to 0 beside it,
-            // since a capture whose index starts at zero and whose first sample is at zero is
-            // the common half of the shape. `tstart=` *alone* is refused rather than taken to
-            // mean a 1 s interval: a time base given by halves is a guess, and this field
-            // exists precisely so that nothing about the time base is guessed.
-            let time_base = match (fields.get("tstep"), fields.get("tstart")) {
-                (None, None) => crate::wave_file::TimeBase::Column,
-                (Some(_), _) => crate::wave_file::TimeBase::StartStep {
-                    start: number("tstart", 0.0)?,
-                    step: number("tstep", 0.0)?,
-                },
-                (None, Some(_)) => {
+            // The fields that configured the tolerant loader this one replaced (general-mna#149).
+            // Each is refused by name rather than as an unknown field, because a deck that
+            // carries one was written against the old contract, and the user needs to be told
+            // what replaced it: a file that is classic CSV, so there is nothing left to set.
+            for (field, replaced_by) in [
+                ("skip", "line 1 is always the column header"),
+                ("delim", "the separator is always a comma"),
+                ("tstep", "the time column is always read, in seconds"),
+                ("tstart", "the time column is always read, in seconds"),
+            ] {
+                if fields.get(field).is_some() {
                     return Err(format!(
-                        "line {}: device '{name}': tstart= needs tstep= beside it -- the two \
-                         together say the capture's time is start + step * row, and tstep is \
-                         the one number the file does not hold",
+                        "line {}: device '{name}': field '{field}' was removed -- a capture \
+                         must be classic CSV, so {replaced_by}. Delete the field, and convert \
+                         the file to classic CSV (values separated by commas, a decimal point \
+                         in every number, the column names on line 1, one sample per line \
+                         after it) if it is not",
+                        line_number + 1
+                    ));
+                }
+            }
+            let time = match fields.get("time") {
+                Some(raw) if raw.trim().eq_ignore_ascii_case("none") => {
+                    return Err(format!(
+                        "line {}: device '{name}': time=none was removed -- a capture must have \
+                         a time column, in seconds. Add one to the file and delete time=none",
                         line_number + 1
                     ))
                 }
+                Some(raw) => column_ref(raw),
+                None => crate::wave_file::ColumnRef::Index(0),
             };
             let options = crate::wave_file::LoadOptions {
-                // `time=none`: the file has no time column, and `tstep=` gives the time base
-                // (#91).
-                time: match fields.get("time") {
-                    Some(raw) if raw.trim().eq_ignore_ascii_case("none") => None,
-                    Some(raw) => Some(column_ref(raw)),
-                    None => Some(crate::wave_file::ColumnRef::Index(0)),
-                },
-                time_base,
+                time,
                 columns: fields
                     .get("cols")
                     .map(|raw| raw.split(',').map(column_ref).collect()),
                 names: fields
                     .get("outputs")
                     .map(|raw| raw.split(',').map(|part| part.trim().to_string()).collect()),
-                skip: match fields.get("skip") {
-                    None => None,
-                    Some(raw) => Some(raw.trim().parse::<usize>().map_err(|_| {
-                        format!(
-                            "line {}: device '{name}': skip '{raw}' is not a line count",
-                            line_number + 1
-                        )
-                    })?),
-                },
-                delimiter: match fields.get("delim") {
-                    None => None,
-                    Some(raw) => Some(parse_delimiter(raw).ok_or_else(|| {
-                        format!(
-                            "line {}: device '{name}': delim '{raw}' is not a single character \
-                             (or one of tab, space, comma, semicolon)",
-                            line_number + 1
-                        )
-                    })?),
-                },
                 time_shift,
                 scale: number("scale", 1.0)?,
                 offset: number("offset", 0.0)?,
