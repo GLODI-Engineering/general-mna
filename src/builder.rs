@@ -423,10 +423,14 @@ impl MnaBuilder {
         }
 
         let mut parameter_defaults = BTreeMap::new();
+        // `.param`s whose value this crate cannot read, keyed canonically: refused below if
+        // anything in the system reads one (#125).
+        let mut unreadable: BTreeMap<String, BuildError> = BTreeMap::new();
         for statement in statements {
             if let Statement::Param(param) | Statement::GlobalParam(param) = statement {
                 for (name, raw_value) in &param.assignments {
-                    if let Ok(value) = Expression::parse_scalar(raw_value) {
+                    let parsed = Expression::parse_scalar(raw_value);
+                    if let Ok(value) = parsed {
                         // Keyed canonically, like every other name-keyed map this builder
                         // makes. `.param RLOAD=2k` read by a device written `rload` is
                         // supported behaviour, and the two sides can only meet if one of them
@@ -448,12 +452,35 @@ impl MnaBuilder {
                                  must be finite"
                             ),
                         });
-                    } else {
+                    } else if let Err(message) = parsed {
+                        // Not dropped silently (#125): a parameter nothing in the circuit reads
+                        // -- one a deck shares with another simulator's directives, say -- is a
+                        // warning, and one the circuit does read is a build error, below.
                         warnings.push(format!(
-                            "parameter '{name}' has an expression that is preserved by general-spice-core but is not a scalar MNA value"
+                            "parameter '{name}' is not used by the circuit and was not read: {message}"
                         ));
+                        unreadable.insert(
+                            normalize(name),
+                            BuildError::InvalidParam {
+                                line: param.span.start,
+                                name: name.clone(),
+                                message: format!("cannot be read: {message}"),
+                            },
+                        );
                     }
                 }
+            }
+        }
+        if !unreadable.is_empty() {
+            let read = symbols_read_through_defaults(
+                [&a, &k, &b]
+                    .into_iter()
+                    .flat_map(|matrix| matrix.iter())
+                    .chain(&input_values),
+                &parameter_defaults,
+            );
+            if let Some(error) = read.iter().find_map(|symbol| unreadable.remove(symbol)) {
+                return Err(error);
             }
         }
 
@@ -910,6 +937,29 @@ fn validate_trailing_fields(
         PositionalGrammar::DiodeModel => validate_diode_positional(element, &positional),
         _ => Ok(()),
     }
+}
+
+/// Every symbol `expressions` read, canonically spelled, followed through `defaults`: a
+/// symbol naming a `.param` counts the symbols its default reads too.
+fn symbols_read_through_defaults<'e>(
+    expressions: impl Iterator<Item = &'e Expression>,
+    defaults: &BTreeMap<String, Expression>,
+) -> BTreeSet<String> {
+    let mut pending: Vec<String> = Vec::new();
+    for expression in expressions {
+        pending.extend(expression.symbols());
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(symbol) = pending.pop() {
+        let symbol = normalize(&symbol);
+        if let Some(default) = defaults.get(&symbol) {
+            if !seen.contains(&symbol) {
+                pending.extend(default.symbols());
+            }
+        }
+        seen.insert(symbol);
+    }
+    seen
 }
 
 /// A positional-token diagnostic on `element`, in the same shape as the field diagnostics above.

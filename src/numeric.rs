@@ -1807,11 +1807,9 @@ mod evaluate_cached_agrees_with_evaluate {
         // changes `A`, so the closure in memoryless_symbols has to reach it -- watching only
         // the names appearing literally in `A` would serve a stale conductance.
         //
-        // The default is inserted by hand rather than written as `.param rtotal={rbase*2}`,
-        // because this parser keeps only *constant* parameter defaults: that netlist leaves
-        // `rtotal` with no default at all, so it would not exercise the closure. Driving the
-        // field directly is the point here -- the closure is what is under test, not the
-        // parser.
+        // The default is inserted by hand rather than written as `.param rtotal={rbase*2}`.
+        // Until #125 that netlist left `rtotal` with no default at all; the parser reads it
+        // now, but driving the field directly keeps the closure, not the parser, under test.
         let mut system =
             system(".param rbase=100\nV1 in 0 5\nR1 in out {rtotal}\nR2 out 0 1k\nC1 out 0 1u");
         assert!(
