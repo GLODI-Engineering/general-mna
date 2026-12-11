@@ -467,7 +467,9 @@ pub enum BlockKind {
     /// - `outputs=<n1,n2,...>` — optional; names the outputs, overriding the file's header.
     /// - `time=<column>` / `cols=<c1,c2>` — optional; which column is time (default: the
     ///   first), and which become outputs (default: all the others). Either may be a 1-based
-    ///   position or a name from the header.
+    ///   position or a name from the header. `time=none` says the file has **no** time column,
+    ///   a file of pure amplitudes such as an ADC log: every column becomes an output, and
+    ///   `tstep=` is required to give the time base.
     /// - `interp=linear|hold` — optional (default `linear`).
     /// - `after=hold|repeat|zero|error` — optional (default `hold`); what the source does past
     ///   the capture's last sample. `error` refuses a run that would outlast the data, which is
@@ -490,8 +492,10 @@ pub enum BlockKind {
     ///
     /// ## Errors
     /// Every refusal names the file and, where there is one, the line: a missing file, a ragged
-    /// row, a non-numeric field, a time column that decreases, a one-column file, a column that
-    /// is not there (listing the ones that are), and a number written with a decimal comma —
+    /// row, a non-numeric field, a time column that decreases, a one-column file (naming
+    /// `time=none` with `tstep=`, the way it loads if that column is the values), `time=none`
+    /// without `tstep=`, a column that is not there (listing the ones that are), and a number
+    /// written with a decimal comma —
     /// which is refused rather than guessed at, because `0,001;1,23` is four fields with a
     /// comma separator and two numbers without one. Two outputs that would share a name are
     /// refused too, as is a time column of consecutive integers from zero — a sample index read
@@ -500,7 +504,7 @@ pub enum BlockKind {
     ///
     /// ## Netlist form
     /// ```text
-    /// NAME kind=filewave path=<file> [outputs=<n1,n2>] [time=<col>] [cols=<c1,c2>]
+    /// NAME kind=filewave path=<file> [outputs=<n1,n2>] [time=<col>|none] [cols=<c1,c2>]
     ///      [interp=linear|hold] [after=hold|repeat|zero|error] [tshift=auto|none|<s>]
     ///      [tstart=<s>] [tstep=<s>] [scale=<k>] [offset=<v>] [skip=<n>] [delim=<char>]
     /// ```

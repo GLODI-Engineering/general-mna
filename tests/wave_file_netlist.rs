@@ -245,6 +245,34 @@ fn a_start_without_a_step_is_refused() {
     assert!(error.contains("tstart= needs tstep="), "{error}");
 }
 
+/// `time=none` with `tstep=` loads a file of pure amplitudes; without `tstep=` it is refused,
+/// naming the field to add (#91).
+#[test]
+fn time_none_reads_a_file_with_no_time_column() {
+    let capture = Capture::new("time-none", "0.5\n0.25\n0.125\n");
+    let source = format!(
+        "ADC kind=filewave path={} time=none tstep=1m\n",
+        capture.netlist_path()
+    );
+    match &blocks_of(&source).unwrap()[0].kind {
+        BlockKind::FileWave { columns, .. } => {
+            assert_eq!(columns[0], vec![(0.0, 0.5), (1e-3, 0.25), (2e-3, 0.125)]);
+        }
+        other => panic!("expected a FileWave, got {other:?}"),
+    }
+
+    let source = format!(
+        "ADC kind=filewave path={} time=none\n",
+        capture.netlist_path()
+    );
+    let error = blocks_of(&source).unwrap_err();
+    assert!(error.contains("line 1: device 'ADC'"), "{error}");
+    assert!(
+        error.contains("time=none") && error.contains("tstep="),
+        "{error}"
+    );
+}
+
 /// A sample index left as it is fails at parse time, with the loader's own diagnosis and the
 /// netlist position in front of it -- not ten seconds into a run, and not silently.
 #[test]
