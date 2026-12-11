@@ -52,8 +52,10 @@ fn numeric_state_space(
     }
     .map_err(value_error)?;
     let values: BTreeMap<_, _> = values.into_iter().collect();
+    // The structural evaluation: a state-space model needs `A`, `K` and `B`, and its inputs are
+    // left symbolic on purpose, so a source with no value given is not an error here (#135).
     let state_space = system
-        .evaluate(&values)
+        .evaluate_structure(&values)
         .map_err(value_error)?
         .to_state_space(tolerance)
         .map_err(value_error)?;

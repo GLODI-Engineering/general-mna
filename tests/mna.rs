@@ -161,17 +161,20 @@ fn converter_switch_phases_average_with_duty_ratio() {
     assert!(expression.contains("Ron"));
     assert!(expression.contains("Roff"));
 
-    let evaluated = numeric(
-        &averaged,
-        &[
-            ("D", 0.4),
-            ("Ron", 1e-3),
-            ("Roff", 1e9),
-            ("L", 100e-6),
-            ("C", 100e-6),
-            ("R", 10.0),
-        ],
-    );
+    // `Vin` is left out on purpose: a state-space reduction needs `A`, `K` and `B`, not the
+    // source's value, so this is the structural evaluation (#135).
+    let values = [
+        ("D", 0.4),
+        ("Ron", 1e-3),
+        ("Roff", 1e9),
+        ("L", 100e-6),
+        ("C", 100e-6),
+        ("R", 10.0),
+    ]
+    .into_iter()
+    .map(|(name, value)| (name.to_string(), value))
+    .collect::<BTreeMap<_, _>>();
+    let evaluated = averaged.evaluate_structure(&values).unwrap();
     let state_space = evaluated.to_state_space(1e-12).unwrap();
     assert_eq!(state_space.states.len(), 2);
     assert!(state_space.states.contains(&"I(L1)".to_string()));
@@ -277,10 +280,20 @@ fn sin_source_is_stamped_as_a_symbol_not_a_baked_literal() {
     // row, not directly on a node row -- see `stamp_voltage_source`), not row 0.
     let branch_row = index(&system, "I(V1)");
 
-    // Without the caller supplying "V1" in `values`, u is 0 there (documented NAN-as-zero
-    // fallback for a symbol the caller didn't provide).
-    let evaluated_missing = system.evaluate(&BTreeMap::new()).unwrap();
-    assert_eq!(evaluated_missing.u[branch_row], 0.0);
+    // Without the caller supplying "V1", evaluating the sources is an error naming it: until
+    // #135 it was NaN, skipped, and `u` there read 0, a 0 V source nobody asked for. The
+    // structural evaluation still answers, with NaN in the one row the source drives.
+    assert_eq!(
+        system.evaluate(&BTreeMap::new()).unwrap_err(),
+        general_mna::EvaluationError::MissingSymbol("V1".to_string())
+    );
+    let structure = system.evaluate_structure(&BTreeMap::new()).unwrap();
+    assert!(structure.u[branch_row].is_nan());
+    assert!(structure
+        .u
+        .iter()
+        .enumerate()
+        .all(|(row, value)| row == branch_row || *value == 0.0));
 
     // With the caller supplying the transient function's own value at some t, u reflects it
     // exactly -- this is the whole point: the same MnaSystem, evaluated with different

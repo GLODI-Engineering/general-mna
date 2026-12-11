@@ -330,6 +330,38 @@ impl MnaSystem {
         seen
     }
 
+    /// `A`, `K` and `B` for a caller that does not need the sources' values: a state-space
+    /// reduction, an averaged model, a look at the matrices of a circuit whose inputs are left
+    /// symbolic on purpose (#135).
+    ///
+    /// Equal to [`evaluate`](Self::evaluate) wherever `evaluate` succeeds. Where a source's
+    /// value does not evaluate, `evaluate` fails; this sets that entry of `input_values` to
+    /// NaN, and NaN propagates into every row of `u` that source drives. A row it does not
+    /// drive keeps its value. So `u` is never silently short of a source: a row with a missing
+    /// input reads NaN, not the sum of the inputs that happened to evaluate.
+    ///
+    /// `A`, `K` and `B` must still evaluate: a value they read that is missing is an error here
+    /// as everywhere.
+    pub fn evaluate_structure(
+        &self,
+        values: &BTreeMap<String, f64>,
+    ) -> Result<NumericMnaSystem, EvaluationError> {
+        let explain = |error| self.explain(error, values);
+        let environment = self.environment(values);
+        let mut out = NumericMnaSystem::default();
+        evaluate_matrix_into(&self.b, &environment, &mut out.b).map_err(explain)?;
+        out.input_values = self
+            .input_values
+            .iter()
+            .map(|expression| expression.evaluate(&environment).unwrap_or(f64::NAN))
+            .collect();
+        sum_inputs(&out.b, &out.input_values, self.unknowns.len(), &mut out.u);
+        evaluate_matrix_into(&self.a, &environment, &mut out.a).map_err(explain)?;
+        evaluate_matrix_into(&self.k, &environment, &mut out.k).map_err(explain)?;
+        self.write_names(&mut out);
+        Ok(out)
+    }
+
     /// Evaluates **only** the source vector `u`, skipping `A` and `K`.
     ///
     /// Equal, always, to `self.evaluate(values)?.u` -- the two share the code that computes it,
@@ -485,7 +517,9 @@ impl MnaSystem {
     /// buffers given -- in place when they already have the right length, so a caller reusing
     /// them allocates nothing.
     ///
-    /// Shared by every `evaluate*` method so the vector cannot differ between them.
+    /// Shared by every `evaluate*` method so the vector cannot differ between them. A source
+    /// value that does not evaluate is an error (#135): before, it became NaN and was skipped
+    /// when `u` was summed, so the source drove the circuit with 0 and the call succeeded.
     fn evaluate_sources_into(
         &self,
         environment: &BTreeMap<String, f64>,
@@ -495,22 +529,27 @@ impl MnaSystem {
     ) -> Result<(), EvaluationError> {
         evaluate_matrix_into(&self.b, environment, b)?;
         input_values.clear();
-        input_values.extend(
-            self.input_values
-                .iter()
-                .map(|expression| expression.evaluate(environment).unwrap_or(f64::NAN)),
-        );
-        let order = self.unknowns.len();
-        u.clear();
-        u.resize(order, 0.0);
-        for (row, slot) in u.iter_mut().enumerate() {
-            for (column, input_value) in input_values.iter().enumerate() {
-                if !input_value.is_nan() {
-                    *slot += b[(row, column)] * input_value;
-                }
+        for expression in &self.input_values {
+            input_values.push(expression.evaluate(environment)?);
+        }
+        sum_inputs(b, input_values, self.unknowns.len(), u);
+        Ok(())
+    }
+}
+
+/// `u = B * input_values`, written into `u`. A zero entry of `B` contributes nothing even when
+/// its input is NaN, so a NaN input reaches exactly the rows its source drives, which is what
+/// [`MnaSystem::evaluate_structure`] promises.
+fn sum_inputs(b: &Matrix<f64>, input_values: &[f64], order: usize, u: &mut Vec<f64>) {
+    u.clear();
+    u.resize(order, 0.0);
+    for (row, slot) in u.iter_mut().enumerate() {
+        for (column, input_value) in input_values.iter().enumerate() {
+            let entry = b[(row, column)];
+            if entry != 0.0 {
+                *slot += entry * input_value;
             }
         }
-        Ok(())
     }
 }
 

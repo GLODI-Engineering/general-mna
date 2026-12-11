@@ -241,7 +241,16 @@ impl MnaBuilder {
                 // Unique by the pass above, so this never overwrites a column.
                 input_by_element.insert(normalize(&element.name), column);
                 inputs.push(element.name.clone());
-                input_values.push(Expression::symbol(format!("{}_Ioff", element.name)));
+                if self.switch_state(element).is_some() {
+                    // A switched diode is stamped as a plain resistance below, with no Norton
+                    // source: its `B` column is zero, and so is the current it injects. Said as
+                    // the constant it is, rather than as `{name}_Ioff`, a symbol no caller
+                    // supplies for a switch, which only evaluated because a source value that
+                    // did not evaluate used to count as 0 (#135).
+                    input_values.push(Expression::zero());
+                } else {
+                    input_values.push(Expression::symbol(format!("{}_Ioff", element.name)));
+                }
             }
         }
 
