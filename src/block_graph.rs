@@ -1366,7 +1366,7 @@ pub enum BlockKind {
     ///
     /// | name | formula | notes |
     /// |---|---|---|
-    /// | `abs` | $|x|$ | |
+    /// | `abs` | $\lvert x\rvert$ | |
     /// | `acos` | $\arccos x$ | |
     /// | `acosh` | $\operatorname{arcosh} x$ | |
     /// | `asin` | $\arcsin x$ | |
@@ -1440,8 +1440,8 @@ pub enum BlockKind {
     /// | `max` | $\max(x, y)$ | |
     /// | `min` | $\min(x, y)$ | |
     /// | `pow` | $x^y$ | plain `f64::powf` (negative base with non-integer exponent is NaN) |
-    /// | `pwr` | $|x|^y$ | like `pow` but always real-valued (a negative base raised to a non-integer power would otherwise be complex) |
-    /// | `pwrs` | $\operatorname{sgn}(x)\,|x|^y$ | `pwr` with `x`'s original sign reapplied — odd-symmetric |
+    /// | `pwr` | $\lvert x\rvert^y$ | like `pow` but always real-valued (a negative base raised to a non-integer power would otherwise be complex) |
+    /// | `pwrs` | $\operatorname{sgn}(x)\,\lvert x\rvert^y$ | `pwr` with `x`'s original sign reapplied — odd-symmetric |
     ///
     /// `anglewrap` is the special member: `(alpha, beta) -> theta` — the `atan2(beta, alpha)`
     /// angle shifted by a full turn when negative, so `theta` stays in `[0, 2*pi)` and is a

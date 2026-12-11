@@ -44,10 +44,10 @@ cargo test -p general-mna --all-targets
 cargo test -p general-mna --all-targets --features python
 cargo test -p general-mna --doc
 
-# Not `-D warnings` yet: seven rustdoc warnings stand on main (links to private items and a
-# table), #131. A genuine doc-build error still fails here.
+# Warnings denied (#131): a public doc linking to a private item, or a `|` inside a table
+# cell's math, renders wrong on docs.rs while every other gate stays green.
 step "doc"
-cargo doc -p general-mna --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc -p general-mna --no-deps
 
 step "python"
 PYTHONPATH=python python3 -W error -m unittest discover -s python/tests -v
