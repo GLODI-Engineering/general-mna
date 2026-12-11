@@ -455,7 +455,7 @@ impl MnaSystem {
     /// nothing, so a `.param` whose value is another `.param` resolves instead of silently
     /// vanishing from the environment. A caller's value for a name wins outright: a default for
     /// a name already supplied is never evaluated.
-    fn environment(&self, values: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
+    pub(crate) fn environment(&self, values: &BTreeMap<String, f64>) -> BTreeMap<String, f64> {
         let mut environment: BTreeMap<String, f64> = values
             .iter()
             .map(|(name, value)| (normalize_symbol(name), *value))
@@ -489,7 +489,11 @@ impl MnaSystem {
     ///
     /// Only an error's path pays for it: the symbol table is rebuilt once, cold, from the same
     /// `values`, so it is the table the failed evaluation ran against.
-    fn explain(&self, error: EvaluationError, values: &BTreeMap<String, f64>) -> EvaluationError {
+    pub(crate) fn explain(
+        &self,
+        error: EvaluationError,
+        values: &BTreeMap<String, f64>,
+    ) -> EvaluationError {
         let EvaluationError::MissingSymbol(name) = &error else {
             return error;
         };
