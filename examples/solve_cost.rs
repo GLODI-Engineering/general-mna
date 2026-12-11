@@ -20,7 +20,7 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-use general_mna::{build_system, factor, EvaluationError, Matrix};
+use general_mna::{build_system, factor, EvaluationError, Matrix, SparseMatrix};
 use general_spice_core::Dialect;
 
 /// The pivot tolerance general-simulator's transient loop factors with.
@@ -126,6 +126,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::hint::black_box(factored.solve(&rhs).expect("the order matches"));
     });
 
+    // Assembly, dense against sparse (#100): `A` and `K` from the expressions, every step a
+    // value changes. The sparse form writes its 1109-or-so slots and nothing else.
+    let assemble_dense = time(rounds, || {
+        std::hint::black_box(system.evaluate_structure(&values).expect("evaluated above"));
+    });
+    let (mut sparse_a, mut sparse_k) = (SparseMatrix::default(), SparseMatrix::default());
+    let assemble_sparse = time(rounds, || {
+        system
+            .evaluate_sparse_into(&values, &mut sparse_a, &mut sparse_k)
+            .expect("evaluated above");
+    });
+
     println!("deck                      {deck}");
     println!("order                     {n}");
     println!(
@@ -144,5 +156,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("control: form A + K/dt    {control:.0} ns");
     println!("factor                    {factor_ns:.0} ns");
     println!("substitute                {solve_ns:.0} ns");
+    println!("assemble A, K: dense      {assemble_dense:.0} ns");
+    println!("assemble A, K: sparse     {assemble_sparse:.0} ns");
     Ok(())
 }

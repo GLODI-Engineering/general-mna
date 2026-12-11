@@ -29,6 +29,7 @@ mod factor;
 mod hierarchy;
 mod matrix;
 mod numeric;
+mod sparse;
 mod symbolic;
 mod system;
 mod system_builder;
@@ -47,6 +48,7 @@ pub use numeric::{
     EvaluationCache, InitialStateError, NumericMnaSystem, NumericStateSpace, NumericView,
     StateSpaceError, DEFAULT_INITIAL_STATE_TOLERANCE,
 };
+pub use sparse::{SparseMatrix, SparsePattern};
 pub use symbolic::{
     faddeev_leverrier, SymbolicStateSpace, SymbolicTransferFunction, TransferFunctionError,
 };
