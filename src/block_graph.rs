@@ -2518,6 +2518,14 @@ pub enum PhysicalDomain {
 /// (`cscript`/`pyblock`/`pyfunc`/`octfunc`/`octblock`) take no free-form parameters from the
 /// netlist line either.
 ///
+/// **Parameter expressions.** A numeric field may be written as an expression wrapped in
+/// `{...}` or `'...'`, as an element card's value may: `va={A}`, `freq='2*F'`. It is evaluated
+/// once, when the deck is built, against the deck's `.param` values, and inside a `.subckt`
+/// against that body's formal parameters, so each instance of a subcircuit can give its blocks
+/// their own values (general-mna#148). The expression must contain no spaces, since a space ends
+/// a field. One that names no `.param` or formal is refused: `line N: device '<name>' field
+/// '<key>' = {<expr>} does not evaluate: ...`. A field that is not wrapped is read as written.
+///
 /// **Initial conditions.** Every block that carries state across steps accepts an optional
 /// `ic=` (each such variant's own `## Parameters` says what it means there); an `ic=` on any
 /// other kind is rejected rather than dropped — `line N: device '<name>' field 'ic': this kind

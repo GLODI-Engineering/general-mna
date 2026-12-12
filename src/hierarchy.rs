@@ -722,10 +722,12 @@ fn mangle_block(
         } else if ELECTRICAL_REF_FIELDS.contains(&key.as_str()) {
             *value = resolve(value);
         } else {
-            // Every other field is a *value*: `freq=100k`, `gain={Kp}`, `kind=pwm`. A formal
-            // parameter named in one is resolved here for the same reason an element card's is
-            // -- a block inside a parameterised subcircuit is as much part of the circuit as a
-            // resistor, and a `{Kp}` it could not resolve would fail as an undeclared symbol.
+            // Every other field is a *value*: `freq=100k`, `k={Kp}`, `kind=pwm`. A formal
+            // parameter named in one is substituted here for the same reason an element card's
+            // is: a block inside a parameterised subcircuit is as much part of the circuit as a
+            // resistor. This only rewrites the text (`k={Kp}` becomes `k={2.5}`); the number is
+            // produced later, when `system_builder::build_system` evaluates every braced block
+            // field against the deck's `.param` values (#148).
             *value = substitute(value);
         }
     }
