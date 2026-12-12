@@ -186,10 +186,16 @@ pub fn build_system(source: &str, dialect: Dialect) -> Result<System, String> {
     // erroring.
     let mut phys2sig_branch_checks: Vec<(String, String, usize)> = Vec::new();
 
+    // Every `.param`, resolved to a number once: what a braced block field is evaluated
+    // against (#148). The same environment the electrical system's own evaluation uses, so a
+    // `.param` means one value whether a resistor or a block reads it.
+    let parameters = mna.environment(&BTreeMap::new());
+
     for stmt in &statements {
         let Statement::BlockInstance(bi) = stmt else {
             continue;
         };
+        let bi = &evaluate_field_expressions(bi, &parameters)?;
         match build_kind(bi)? {
             Kind::IdealDiode(d) => {
                 ideal_diodes.insert(bi.name.clone(), d);
@@ -684,6 +690,59 @@ fn parse_matrix_rows(
         .into_iter()
         .map(|row| parse_vector(row, name, field, line_number))
         .collect()
+}
+
+/// A block statement with every field written as a parameter expression -- `va={A}`,
+/// `k='2*Kp'` -- replaced by the number it evaluates to, against the deck's `.param` values
+/// (#148).
+///
+/// Block fields are read as literal numbers by [`build_kind`], so without this `va={A}` was
+/// refused as "not a number" even when `.param A=5` was right there. This is also what makes
+/// a subcircuit's formal reach a block: `hierarchy::flatten` substitutes the instance's value
+/// into the body's `{AMP}`, leaving `{5}` (or `{(3+1)*2}`), and that is evaluated here like
+/// any other expression.
+///
+/// Only a field that is an expression **as a whole** is evaluated: one wrapped in `{...}` or
+/// `'...'`, the delimiters the grammar gives an expression (docs/GRAMMAR.md section 5). A bare
+/// token is left alone, since in a field it can be a signal name, a keyword or a path. The
+/// value replaces the text in Rust's shortest round-trip spelling, so the field's own reader
+/// sees exactly the number the expression produced.
+fn evaluate_field_expressions(
+    stmt: &general_spice_core::ast::BlockInstance,
+    parameters: &BTreeMap<String, f64>,
+) -> Result<general_spice_core::ast::BlockInstance, String> {
+    let mut resolved = stmt.clone();
+    for (key, value) in &mut resolved.fields {
+        let trimmed = value.trim();
+        let is_expression = trimmed.len() >= 2
+            && ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('\'') && trimmed.ends_with('\'')));
+        if !is_expression {
+            continue;
+        }
+        let line = stmt.span.start;
+        let name = &stmt.name;
+        let number = crate::Expression::parse_scalar(trimmed)
+            .map_err(|message| {
+                format!("line {line}: device '{name}' field '{key}' = {trimmed}: {message}")
+            })?
+            .evaluate(parameters)
+            .map_err(|error| {
+                format!(
+                    "line {line}: device '{name}' field '{key}' = {trimmed} does not evaluate: \
+                     {error} -- a block field's expression reads the deck's .param values and, \
+                     inside a .subckt, that body's formal parameters"
+                )
+            })?;
+        if !number.is_finite() {
+            return Err(format!(
+                "line {line}: device '{name}' field '{key}' = {trimmed} evaluates to {number}, \
+                 and a field value must be finite"
+            ));
+        }
+        *value = number.to_string();
+    }
+    Ok(resolved)
 }
 
 fn build_kind(stmt: &general_spice_core::ast::BlockInstance) -> Result<Kind, String> {
