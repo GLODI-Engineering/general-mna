@@ -1,17 +1,26 @@
 # The contributor licence agreement, checked on every pull request.
 #
 # An outside pull request is asked to agree to CLA.md in a pull request comment. The agreement
-# is stored in this repository, in `signatures/version1/cla.json` -- the action creates that
-# file on the first signature, so it must not be created by hand. Nothing is kept outside this
-# repository and no cross-repository token is needed.
+# is stored in this repository, in `signatures/version1/cla.json` on the `cla-signatures` branch
+# -- the action creates that file on the first signature, so it must not be created by hand.
+# Nothing is kept outside this repository and no cross-repository token is needed.
+#
+# The signature record is on a branch of its own, not on the default branch, because the ruleset
+# on the default branch requires every change to arrive through a pull request and this
+# workflow's GITHUB_TOKEN is not one of its bypass actors. Committing a signature there is
+# refused with "Repository rule violations found", and because the step below is
+# `continue-on-error`, the run still reports success while recording nothing. The alternative --
+# making Actions a bypass actor -- would let every workflow here push to the default branch.
 #
 # Pinned to contributor-assistant/github-action v2.6.1 (the latest release) by its commit SHA,
 # so the version cannot move under us.
 name: CLA
 
 on:
-  # pull_request_target, not pull_request: the signature is committed to this repository's
-  # default branch, and a pull request from a fork cannot be given write access to it.
+  # pull_request_target, not pull_request: the signature is committed to this repository, and a
+  # pull request from a fork cannot be given write access to it. The event is allowed for this
+  # one workflow path by a repository Actions event policy; without it every run fails at
+  # startup, because GitHub restricts pull_request_target on public repositories by default.
   pull_request_target:
     types: [opened, synchronize, closed]
   issue_comment:
@@ -50,7 +59,8 @@ jobs:
         with:
           path-to-document: https://github.com/GLODI-Engineering/general-mna/blob/main/CLA.md
           path-to-signatures: signatures/version1/cla.json
-          branch: main
+          # Not the default branch: see the top of this file.
+          branch: cla-signatures
           allowlist: Elvis-codeur,bot*
           # The sentence CLA.md asks a contributor to post, and the one the `if` above
           # matches. The three must stay the same sentence.
