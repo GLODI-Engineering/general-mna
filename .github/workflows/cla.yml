@@ -37,22 +37,26 @@ jobs:
   cla:
     name: The contributor licence is agreed
     runs-on: ubuntu-latest
-    # Not on the owner's own pull requests: his commits are already his. The allowlist below
-    # says the same to the action, for a comment event, where the payload carries the
-    # commenter rather than the pull request's author.
+    # Every pull request runs this, the owner's own included. This check is required on the
+    # default branch, and a required check that reports `skipped` instead of a conclusion is
+    # not something to bet a merge on. What excuses the owner is the allowlist below, inside
+    # the action: it reports that all contributors have signed and the job ends green.
+    #
+    # The comment event is still filtered, because it fires on every comment on every issue
+    # and only these two sentences mean anything to the action.
     if: >-
-      (github.event_name == 'pull_request_target'
-        && github.event.pull_request.user.login != 'Elvis-codeur')
+      github.event_name == 'pull_request_target'
       || (github.event_name == 'issue_comment'
         && github.event.issue.pull_request != null
         && (github.event.comment.body == 'recheck'
           || github.event.comment.body == 'I have read the Contributor License Agreement in CLA.md and I agree to it.'))
     steps:
-      # continue-on-error, deliberately: a check about paperwork must never become the thing
-      # that stops every pull request. If the action breaks, is rate-limited or disappears,
-      # this job still ends green and the agreement is collected by hand.
+      # No continue-on-error, deliberately, and this reverses the earlier reasoning here. A
+      # paperwork check that cannot refuse is an invitation, and an unsigned merge cannot be
+      # undone: the copyright is divided from that moment. If the action breaks, is
+      # rate-limited or disappears, every pull request stops until it is fixed or this rule is
+      # lifted -- which is a thing that can be undone. That is the trade, made on 2026-12-19.
       - name: Check the agreement
-        continue-on-error: true
         uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
