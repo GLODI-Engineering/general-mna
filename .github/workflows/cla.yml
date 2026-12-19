@@ -1,32 +1,37 @@
 # The contributor licence agreement, checked on every pull request.
 #
-# An outside pull request is asked to agree to CLA.md in a pull request comment. The agreement
-# is stored in this repository, in `signatures/version1/cla.json` on the `cla-signatures` branch
-# -- the action creates that file on the first signature, so it must not be created by hand.
+# An outside pull request is asked to agree to CLA.md in a pull request comment. The agreement is
+# stored in this repository, in `signatures/version1/cla.json` on the `cla-signatures` branch.
 # Nothing is kept outside this repository and no cross-repository token is needed.
 #
-# The signature record is on a branch of its own, not on the default branch, because the ruleset
-# on the default branch requires every change to arrive through a pull request and this
-# workflow's GITHUB_TOKEN is not one of its bypass actors. Committing a signature there is
-# refused with "Repository rule violations found", and because the step below is
-# `continue-on-error`, the run still reports success while recording nothing. The alternative --
-# making Actions a bypass actor -- would let every workflow here push to the default branch.
+# The signature record is on a branch of its own, not on the default branch, because the ruleset on
+# the default branch requires every change to arrive through a pull request and this workflow's
+# GITHUB_TOKEN is not one of its bypass actors. Committing a signature there is refused with
+# "Repository rule violations found". The alternative -- making Actions a bypass actor -- would let
+# every workflow here push to the default branch.
 #
-# Pinned to contributor-assistant/github-action v2.6.1 (the latest release) by its commit SHA,
-# so the version cannot move under us.
+# The check is the organisation's own: GLODI-Engineering/.github/actions/cla, a composite action
+# over the REST API with no bundled JavaScript and so no runtime to deprecate under it. It replaced
+# contributor-assistant/github-action on 2026-12-19, that repository having been archived and made
+# read-only on 2026-03-23 with its last release declaring a Node.js runtime GitHub is withdrawing.
+# The signature record is unchanged in shape, so the two can be swapped for each other in either
+# direction. Pinned by commit SHA, so a change there reaches this repository only when this line
+# is deliberately moved.
 name: CLA
 
 on:
   # pull_request_target, not pull_request: the signature is committed to this repository, and a
-  # pull request from a fork cannot be given write access to it. The event is allowed for this
-  # one workflow path by a repository Actions event policy; without it every run fails at
-  # startup, because GitHub restricts pull_request_target on public repositories by default.
+  # pull request from a fork cannot be given write access to it. The event is allowed for this one
+  # workflow path by a repository Actions event policy; without it every run fails at startup,
+  # because GitHub restricts pull_request_target on public repositories by default.
   pull_request_target:
     types: [opened, synchronize, closed]
   issue_comment:
     types: [created]
 
-# Stated explicitly, because this repository's default workflow token is read-only.
+# Stated explicitly, because this repository's default workflow token is read-only. `actions: write`
+# is what lets an agreement posted as a comment re-run the pull request's own failed run, so the
+# required check is reconsidered without waiting for another push.
 permissions:
   actions: write
   contents: write # the signature file lives in this repository
@@ -37,42 +42,30 @@ jobs:
   cla:
     name: The contributor licence is agreed
     runs-on: ubuntu-latest
-    # Every pull request runs this, the owner's own included. This check is required on the
-    # default branch, and a required check that reports `skipped` instead of a conclusion is
-    # not something to bet a merge on. What excuses the owner is the allowlist below, inside
-    # the action: it reports that all contributors have signed and the job ends green.
+    # Every pull request runs this, the owner's own included. This check is required on the default
+    # branch, and a required check that reports `skipped` instead of a conclusion is not something
+    # to bet a merge on. What excuses the owner is the allowlist below.
     #
-    # The comment event is still filtered, because it fires on every comment on every issue
-    # and only these two sentences mean anything to the action.
+    # Comments are filtered no further than "a comment on a pull request", deliberately: the action
+    # matches the sentence trimmed and case-folded, and a filter in front of it must not be
+    # stricter than the thing it filters for. Filtering on the exact bytes here, as this workflow
+    # did until 2026-12-19, silently dropped any agreement whose capitals or spacing differed.
     if: >-
       github.event_name == 'pull_request_target'
-      || (github.event_name == 'issue_comment'
-        && github.event.issue.pull_request != null
-        && (github.event.comment.body == 'recheck'
-          || github.event.comment.body == 'I have read the Contributor License Agreement in CLA.md and I agree to it.'))
+      || (github.event_name == 'issue_comment' && github.event.issue.pull_request != null)
     steps:
-      # No continue-on-error, deliberately, and this reverses the earlier reasoning here. A
-      # paperwork check that cannot refuse is an invitation, and an unsigned merge cannot be
-      # undone: the copyright is divided from that moment. If the action breaks, is
-      # rate-limited or disappears, every pull request stops until it is fixed or this rule is
-      # lifted -- which is a thing that can be undone. That is the trade, made on 2026-12-19.
+      # No continue-on-error, deliberately. A paperwork check that cannot refuse is an invitation,
+      # and an unsigned merge cannot be undone: the copyright is divided from that moment. If this
+      # check breaks, every pull request stops until it is fixed or the required-check rule is
+      # lifted -- which is a thing that can be undone.
       - name: Check the agreement
-        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08 # v2.6.1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        uses: GLODI-Engineering/.github/actions/cla@3e521ee3e1911fca217739aeea94e0b55b172da4
         with:
-          path-to-document: https://github.com/GLODI-Engineering/general-mna/blob/main/CLA.md
-          path-to-signatures: signatures/version1/cla.json
-          # Not the default branch: see the top of this file.
-          branch: cla-signatures
-          allowlist: Elvis-codeur,bot*
-          # The sentence CLA.md asks a contributor to post, and the one the `if` above
-          # matches. The three must stay the same sentence.
-          custom-pr-sign-comment: I have read the Contributor License Agreement in CLA.md and I agree to it.
-          custom-notsigned-prcomment: >-
-            Thank you for this contribution. Before it can be merged, please read
-            $pathToCLADocument -- a licence grant, not a copyright assignment: you keep the
-            copyright in what you write -- and agree to it by posting the comment below.
-          # The signature file in this repository is the record, so there is no need to lock
-          # a conversation after merging to keep it.
-          lock-pullrequest-aftermerge: false
+          token: ${{ secrets.GITHUB_TOKEN }}
+          document-url: https://github.com/GLODI-Engineering/general-mna/blob/main/CLA.md
+          # The sentence CLA.md asks a contributor to post. The two must stay the same sentence.
+          sign-sentence: I have read the Contributor License Agreement in CLA.md and I agree to it.
+          # `*[bot]` matches dependabot[bot] and github-actions[bot]; the patterns are anchored and
+          # treat brackets literally, so the old `bot*` would no longer match either of them.
+          # web-flow is GitHub's own identity on commits made through its web interface.
+          allowlist: Elvis-codeur,*[bot],web-flow
